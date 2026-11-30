@@ -28,12 +28,11 @@ logger = logging.getLogger(__name__)
 # ``OWNER_WAIT_S`` is the default for the longest the owner may stay silent between answers before
 # the worker gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
 # A live owner on a loaded host can stall past it, so ``owner_wait_seconds`` lets the profile's
-# ``kanban.owner_wait_seconds`` (or ``HERMES_KANBAN_OWNER_WAIT_S``) and the attempt's own
+# ``kanban.owner_wait_seconds`` and the attempt's own
 # ``max_runtime_seconds`` raise it, within ``OWNER_WAIT_MIN_S``..``OWNER_WAIT_MAX_S``.
 OWNER_WAIT_S = 180.0
 OWNER_WAIT_MIN_S = 30.0
 OWNER_WAIT_MAX_S = 3600.0
-OWNER_WAIT_ENV = 'HERMES_KANBAN_OWNER_WAIT_S'
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 
@@ -41,18 +40,15 @@ ADMISSION_ANSWER_MARGIN_S = 60.0
 def owner_wait_seconds(params, board_db):
     """Seconds the owner may stay silent before the worker gives up.
 
-    The configured wait is ``HERMES_KANBAN_OWNER_WAIT_S``, else ``kanban.owner_wait_seconds``, else
-    ``OWNER_WAIT_S``; a non-numeric value is skipped with a warning and an out-of-range one clamped
-    to ``OWNER_WAIT_MIN_S``..``OWNER_WAIT_MAX_S``. The attempt's ``max_runtime_seconds`` (capped at
-    ``OWNER_WAIT_MAX_S``) raises it: a card allowed 900 s of runtime tolerates 900 s of silence."""
+    The configured wait is ``kanban.owner_wait_seconds``, else ``OWNER_WAIT_S``. A value that is not
+    a finite number (a string, a boolean, an integer too large for a float) is ignored with a warning
+    and the default is used; an out-of-range number is clamped to ``OWNER_WAIT_MIN_S``..
+    ``OWNER_WAIT_MAX_S``. The attempt's ``max_runtime_seconds`` (capped at ``OWNER_WAIT_MAX_S``)
+    raises it: a card allowed 900 s of runtime tolerates 900 s of silence."""
     configured = None
-    raw_env = os.environ.get(OWNER_WAIT_ENV, '').strip()
-    if raw_env:
-        configured = _wait_value(raw_env, OWNER_WAIT_ENV)
-    if configured is None:
-        raw_cfg = _kanban_config().get('owner_wait_seconds')
-        if raw_cfg is not None:
-            configured = _wait_value(raw_cfg, 'kanban.owner_wait_seconds')
+    raw_cfg = _kanban_config().get('owner_wait_seconds')
+    if raw_cfg is not None:
+        configured = _wait_value(raw_cfg, 'kanban.owner_wait_seconds')
     if configured is None:
         configured = OWNER_WAIT_S
     max_runtime = _attempt_max_runtime(params, board_db)
@@ -67,14 +63,14 @@ def _wait_value(raw, source):
         if isinstance(raw, bool):  # YAML ``true`` is an int to float(); never a duration
             raise ValueError(raw)
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an int too large for a float
         value = math.nan
     if not math.isfinite(value):
-        print(f'Kanban owner wait: ignoring non-numeric {source}={raw!r}', file=sys.stderr)
+        logger.warning('Kanban owner wait: ignoring non-numeric %s=%r', source, raw)
         return None
     clamped = min(max(value, OWNER_WAIT_MIN_S), OWNER_WAIT_MAX_S)
     if clamped != value:
-        print(f'Kanban owner wait: {source}={value:g} clamped to {clamped:g}s', file=sys.stderr)
+        logger.warning('Kanban owner wait: %s=%g clamped to %gs', source, value, clamped)
     return clamped
 
 
@@ -241,10 +237,9 @@ def _submit():
         board_db = os.environ['HERMES_KANBAN_DB']
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
-            # The busy timeout and owner wait are host tuning knobs, not task identity: the answer
-            # budget and ``owner_wait_seconds`` read them.
+            # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.
             if key.startswith('HERMES_KANBAN_') and key not in (
-                    'HERMES_KANBAN_HOME', 'HERMES_KANBAN_BUSY_TIMEOUT_MS', OWNER_WAIT_ENV):
+                    'HERMES_KANBAN_HOME', 'HERMES_KANBAN_BUSY_TIMEOUT_MS'):
                 os.environ.pop(key)
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)

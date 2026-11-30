@@ -68,7 +68,7 @@ async def _no_sleep(_seconds):
 
 # How long a silent owner is waited out. A live owner on a loaded host (RAM over 90%) stopped
 # answering for 182 s mid-card and the fixed 180 s wait failed an 8-minute card with "Kanban owner
-# silent for 182s". The wait comes from ``kanban.owner_wait_seconds`` (or HERMES_KANBAN_OWNER_WAIT_S),
+# silent for 182s". The wait comes from ``kanban.owner_wait_seconds`` 
 # and an attempt's own ``max_runtime_seconds`` raises it.
 
 LIVE_REFUSAL = "Gateway connection failed; no local fallback"
@@ -83,7 +83,6 @@ def board_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.delenv(kanban_worker_client.OWNER_WAIT_ENV, raising=False)
     monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
     kb.init_db()
     return home
@@ -118,27 +117,37 @@ def test_the_profile_config_sets_the_wait(board_home):
     assert _wait() == 600.0
 
 
-def test_the_env_overrides_the_config(board_home, monkeypatch):
+def test_there_is_no_env_override(board_home, monkeypatch):
     _set_owner_wait(board_home, 600)
     monkeypatch.setenv("HERMES_KANBAN_OWNER_WAIT_S", "900")
-    assert _wait() == 900.0
+    assert _wait() == 600.0
 
 
-@pytest.mark.parametrize("config, env, expected", [
-    ('"soon"', None, 180.0),        # non-numeric config -> default
-    ("true", None, 180.0),          # YAML bool is not a duration
-    (None, "abc", 180.0),           # non-numeric env, no config -> default
-    ("600", "abc", 600.0),          # non-numeric env falls through to the config
-    ("5", None, 30.0),              # floored
-    ("99999", None, 3600.0),        # capped
+@pytest.mark.parametrize("config, expected", [
+    ('"soon"', 180.0),        # non-numeric -> default
+    ("true", 180.0),          # YAML bool is not a duration
+    ("1" + "0" * 400, 180.0),  # an int too large for a float is invalid, not a crash
+    (".inf", 180.0),          # not finite
+    ("5", 30.0),              # floored
+    ("99999", 3600.0),        # capped
 ])
-def test_an_invalid_wait_falls_back_with_a_warning(board_home, monkeypatch, capsys, config, env, expected):
-    if config is not None:
-        _set_owner_wait(board_home, config)
-    if env is not None:
-        monkeypatch.setenv("HERMES_KANBAN_OWNER_WAIT_S", env)
+def test_an_invalid_wait_falls_back_with_a_warning(board_home, caplog, config, expected):
+    _set_owner_wait(board_home, config)
     assert _wait() == expected
-    assert "Kanban owner wait:" in capsys.readouterr().err
+    assert "Kanban owner wait:" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["oserror", "backend_unavailable"])
+def test_an_unreadable_config_falls_back_to_the_default(board_home, monkeypatch, caplog, kind):
+    from hermes_cli import config as hermes_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    def _fail():
+        # ConfigBackendUnavailable is a SystemExit: it must not end the worker either.
+        raise OSError("boom") if kind == "oserror" else ConfigBackendUnavailable("nope")
+    monkeypatch.setattr(hermes_config, "load_config_readonly", _fail)
+    assert _wait() == 180.0
+    assert "config unreadable" in caplog.text
 
 
 @pytest.mark.parametrize("max_runtime, expected", [(900, 900.0), (7200, 3600.0), (60, 180.0)])
