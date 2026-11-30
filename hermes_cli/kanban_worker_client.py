@@ -8,22 +8,98 @@ except ModuleNotFoundError as exc:
         raise
 
 import asyncio
+from contextlib import closing
 from dataclasses import dataclass
+import logging
+import math
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
 # again is safe: ``kanban.run`` is idempotent per attempt and ``prompt.receipt`` is a read.
-# ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
-# gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
+# ``OWNER_WAIT_S`` is the default for the longest the owner may stay silent between answers before
+# the worker gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
+# A live owner on a loaded host can stall past it, so ``owner_wait_seconds`` lets the profile's
+# ``kanban.owner_wait_seconds`` and the attempt's own
+# ``max_runtime_seconds`` raise it, within ``OWNER_WAIT_MIN_S``..``OWNER_WAIT_MAX_S``.
 OWNER_WAIT_S = 180.0
+OWNER_WAIT_MIN_S = 30.0
+OWNER_WAIT_MAX_S = 3600.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+
+
+def owner_wait_seconds(params, board_db):
+    """Seconds the owner may stay silent before the worker gives up.
+
+    The configured wait is ``kanban.owner_wait_seconds``, else ``OWNER_WAIT_S``. A value that is not
+    a finite number (a string, a boolean, an integer too large for a float) is ignored with a warning
+    and the default is used; an out-of-range number is clamped to ``OWNER_WAIT_MIN_S``..
+    ``OWNER_WAIT_MAX_S``. The attempt's ``max_runtime_seconds`` (capped at ``OWNER_WAIT_MAX_S``)
+    raises it: a card allowed 900 s of runtime tolerates 900 s of silence."""
+    configured = None
+    raw_cfg = _kanban_config().get('owner_wait_seconds')
+    if raw_cfg is not None:
+        configured = _wait_value(raw_cfg, 'kanban.owner_wait_seconds')
+    if configured is None:
+        configured = OWNER_WAIT_S
+    max_runtime = _attempt_max_runtime(params, board_db)
+    if max_runtime is None:
+        return configured
+    return max(configured, min(float(max_runtime), OWNER_WAIT_MAX_S))
+
+
+def _wait_value(raw, source):
+    """*raw* as seconds clamped to the allowed range, or None (with a warning) when not a number."""
+    try:
+        if isinstance(raw, bool):  # YAML ``true`` is an int to float(); never a duration
+            raise ValueError(raw)
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an int too large for a float
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning('Kanban owner wait: ignoring non-numeric %s=%r', source, raw)
+        return None
+    clamped = min(max(value, OWNER_WAIT_MIN_S), OWNER_WAIT_MAX_S)
+    if clamped != value:
+        logger.warning('Kanban owner wait: %s=%g clamped to %gs', source, value, clamped)
+    return clamped
+
+
+def _kanban_config():
+    """The assignee profile's ``kanban:`` section; ``{}`` when its config cannot be read, so the
+    worker falls back to the default wait instead of failing the card before it is submitted."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    try:
+        section = load_config_readonly().get('kanban')
+    except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit on purpose
+        logger.warning('Kanban owner wait: config unreadable; using defaults', exc_info=True)
+        return {}
+    return section if isinstance(section, dict) else {}
+
+
+def _attempt_max_runtime(params, board_db):
+    """This attempt's positive ``max_runtime_seconds`` (the run row snapshots the card's at claim),
+    else None. A board that cannot be read leaves the configured wait alone."""
+    if params.get('run_id') is None or params.get('task_id') is None:
+        return None
+    try:
+        with closing(sqlite3.connect(Path(board_db).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            row = conn.execute('SELECT max_runtime_seconds FROM task_runs WHERE id=? AND task_id=?',
+                (params['run_id'], params['task_id'])).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    value = row[0] if row else None
+    return value if isinstance(value, int) and value > 0 else None
 
 
 def admission_answer_budget():
@@ -56,7 +132,8 @@ async def run(params, board_db):
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
-    # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly.
+    # worker, and one that stays silent for ``owner_wait`` fails the worker honestly.
+    owner_wait = await asyncio.to_thread(owner_wait_seconds, params, board_db)
     claim = _Claim(answered=time.monotonic())
     failures = 0
     while True:
@@ -80,7 +157,7 @@ async def run(params, board_db):
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
             if not restartable(exc):
                 raise
-            if claim.silent_for() >= OWNER_WAIT_S:
+            if claim.silent_for() >= owner_wait:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
@@ -110,7 +187,7 @@ async def _await_receipt(client, params, board_db, claim):
         # submitter had exited (the later-bound worker's submitter-liveness watcher ended it, and the
         # admission was left ``unknown``). The wait is still finite: once the marker commits,
         # ``enforce_max_runtime`` and TTL reclaim skip the run (``owner_reclaim_paused``), so an owner
-        # that stalls after admitting is bounded by this wait and ``OWNER_WAIT_S``.
+        # that stalls after admitting is bounded by this wait and ``owner_wait_seconds``.
         accepted = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
         receipt = accepted['receipt']
         claim.session_id, claim.admission_id = accepted['session_id'], receipt['admission_id']
@@ -161,7 +238,8 @@ def _submit():
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.
-            if key.startswith('HERMES_KANBAN_') and key not in ('HERMES_KANBAN_HOME', 'HERMES_KANBAN_BUSY_TIMEOUT_MS'):
+            if key.startswith('HERMES_KANBAN_') and key not in (
+                    'HERMES_KANBAN_HOME', 'HERMES_KANBAN_BUSY_TIMEOUT_MS'):
                 os.environ.pop(key)
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
