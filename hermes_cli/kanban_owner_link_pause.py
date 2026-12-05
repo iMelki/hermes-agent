@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -34,6 +35,9 @@ _MAX_PAUSE_S = 1800.0
 _STREAK_RESET_S = 3600.0
 _PROBE_INTERVAL_S = 15.0
 _UNKNOWN = "unknown"
+_MAX_STREAK = 16  # 2 ** 15 minutes is far past _MAX_PAUSE_S: the clamp keeps the power small
+_CLOCK_SKEW_S = 60.0  # a pause that starts further ahead than this was stamped by a skewed clock
+LINK_DEATH_LIMIT = 3  # no-strike owner-link deaths in a row one card may have (see link_deaths_before)
 
 _lock = threading.Lock()
 _memory: dict[str, dict] = {}
@@ -74,13 +78,47 @@ def _read(conn) -> Optional[dict]:
     except OSError:
         return {"state": "paused", "code": _UNKNOWN, "since": 0.0, "streak": 1, "tasks": []}
     try:
-        record = json.loads(raw)
-        if (not isinstance(record, dict) or record.get("state") not in ("paused", "clear")
-                or not isinstance(record.get("since"), (int, float)) or isinstance(record.get("since"), bool)):
-            raise ValueError("malformed owner-link pause record")
-    except ValueError:
-        return {"state": "paused", "code": _UNKNOWN, "since": 0.0, "streak": 1, "tasks": []}
+        record = _validated(json.loads(raw))
+    except (ValueError, TypeError, RecursionError):
+        return _unknown_record()
     return record
+
+
+def _unknown_record() -> dict:
+    """What any unreadable or malformed record reads as: paused, cause unknown. It still probes
+    (after the minimum pause) and clears itself once the owner answers."""
+    return {"state": "paused", "code": _UNKNOWN, "since": 0.0, "streak": 1, "tasks": []}
+
+
+def _finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validated(record) -> dict:
+    """*record* with every field checked and clamped, or ValueError (a malformed record).
+
+    ``streak`` must be an int in 1.._MAX_STREAK; ``since`` / ``cleared_at`` / ``streak_reset_at``
+    finite numbers. A value like ``"x"``, ``10**7`` or ``1e9`` used to raise (or burn CPU in
+    ``2 ** streak``) on every dispatch tick."""
+    if not isinstance(record, dict) or record.get("state") not in ("paused", "clear"):
+        raise ValueError("malformed owner-link pause record")
+    if not _finite_number(record.get("since")):
+        raise ValueError("malformed owner-link pause record")
+    streak = record.get("streak", 1)
+    if isinstance(streak, bool) or not isinstance(streak, int) or not 0 <= streak <= _MAX_STREAK:
+        raise ValueError("malformed owner-link pause record")
+    clean = dict(record)
+    clean["streak"] = max(1, streak) if record["state"] == "paused" else streak
+    for field in ("cleared_at", "streak_reset_at"):
+        if field in clean and not _finite_number(clean[field]):
+            raise ValueError("malformed owner-link pause record")
+    if "min_seconds" in clean and not _finite_number(clean["min_seconds"]):
+        clean.pop("min_seconds")
+    tasks = clean.get("tasks", [])
+    clean["tasks"] = [t for t in tasks if isinstance(t, str)] if isinstance(tasks, list) else []
+    if not isinstance(clean.get("code"), (str, type(None))):
+        clean["code"] = _UNKNOWN
+    return clean
 
 
 def _write(conn, record: dict) -> None:
@@ -103,23 +141,34 @@ def _write(conn, record: dict) -> None:
             pass
 
 
-def pause_seconds(streak: int) -> float:
-    return min(_MAX_PAUSE_S, _MIN_PAUSE_S * (2 ** max(0, int(streak) - 1)))
+def pause_seconds(streak) -> float:
+    """The minimum hold for the *streak*-th pause in a row; any bad streak reads as 1 and a large one
+    is clamped before the power, so this never raises or burns CPU."""
+    try:
+        steps = min(max(int(streak), 1), _MAX_STREAK) - 1
+    except (ValueError, TypeError, OverflowError):
+        steps = 0
+    return min(_MAX_PAUSE_S, _MIN_PAUSE_S * (2 ** steps))
 
 
 def enter_pause(conn, *, code: str, task_ids: list[str], now: Optional[float] = None) -> dict:
     """Start (or extend) the board's pause after owner-link failures; returns the record."""
     now = time.time() if now is None else now
-    previous = _read(conn)
+    try:
+        previous = _read(conn)
+    except Exception:  # health: allow BLE001 -- a bad previous record never stops the new pause
+        previous = _unknown_record()
     streak = 1
     if previous is not None:
         if previous.get("state") == "paused":
-            streak = int(previous.get("streak") or 1)
+            streak = previous["streak"]
         elif now - float(previous.get("cleared_at") or 0.0) < _STREAK_RESET_S:
-            streak = int(previous.get("streak") or 0) + 1
+            streak = min(previous["streak"] + 1, _MAX_STREAK)
     tasks = sorted(set(task_ids) | (set(previous.get("tasks") or []) if previous and previous.get("state") == "paused" else set()))
     record = {"state": "paused", "code": str(code), "since": now, "streak": streak, "tasks": tasks,
               "min_seconds": pause_seconds(streak)}
+    if previous is not None and _finite_number(previous.get("streak_reset_at")):
+        record["streak_reset_at"] = previous["streak_reset_at"]
     _write(conn, record)
     return record
 
@@ -154,8 +203,17 @@ def check_pause(conn, *, probe: Optional[Callable[[], bool]] = None, now: Option
     if record is None or record.get("state") != "paused":
         return None
     held = f"owner_link:{record.get('code') or _UNKNOWN}"
-    since = float(record.get("since") or 0.0)
-    if now - since < pause_seconds(int(record.get("streak") or 1)):
+    since = float(record["since"])
+    hold = pause_seconds(record["streak"])  # never above _MAX_PAUSE_S
+    skewed = since > now + _CLOCK_SKEW_S
+    if skewed:
+        # Stamped by a clock that was ahead: a hold measured from it would last until the clock
+        # catches up (a year, or forever). Count from now, and go straight to the probe, which is
+        # the only thing that resumes spawns.
+        since = now
+        if not dry_run:
+            _write(conn, {**record, "since": now})
+    elif now - since < hold:
         return held
     key = _key(conn)
     with _lock:
@@ -168,11 +226,16 @@ def check_pause(conn, *, probe: Optional[Callable[[], bool]] = None, now: Option
         healthy = False
     if not healthy:
         logger.warning("kanban dispatch still paused: gateway owner link unhealthy (%s); no new workers", held)
+        if not dry_run:
+            # A stalled owner, not a bad card: every card's run of link deaths starts over.
+            _write(conn, {**record, "since": since, "streak_reset_at": now})
         return held
     if dry_run:
         return None
-    cleared = {"state": "clear", "since": since, "code": record.get("code"), "streak": int(record.get("streak") or 1),
+    cleared = {"state": "clear", "since": since, "code": record.get("code"), "streak": record["streak"],
                "tasks": [], "cleared_at": now}
+    if _finite_number(record.get("streak_reset_at")):
+        cleared["streak_reset_at"] = record["streak_reset_at"]
     _write(conn, cleared)
     path = _pause_path(conn)
     if path is not None:
@@ -183,3 +246,38 @@ def check_pause(conn, *, probe: Optional[Callable[[], bool]] = None, now: Option
     logger.warning("kanban dispatch resumed: gateway owner link healthy again after %s (paused %.0fs)",
                    held, now - since)
     return None
+
+
+def link_death_reset_at(conn) -> float:
+    """Run history before this time no longer counts toward a card's link-death streak: the last
+    time a health probe found the owner unhealthy (0.0: never; a malformed record: never)."""
+    try:
+        record = _read(conn)
+    except Exception:  # health: allow BLE001 -- unknown history counts in full
+        return 0.0
+    value = record.get("streak_reset_at") if record else None
+    return float(value) if _finite_number(value) else 0.0
+
+
+def link_deaths_before(conn, task_id: str) -> int:
+    """How many of *task_id*'s most recent finished runs, back to the last success or other outcome,
+    were owner-link deaths booked without a strike. Counted from the card's own run history, so a
+    success (or any non-link outcome) resets it, as does an unhealthy probe (``streak_reset_at``).
+    Between two such deaths the board was paused and then cleared by a healthy probe: spawns cannot
+    resume otherwise."""
+    reset_at = link_death_reset_at(conn)
+    count = 0
+    rows = conn.execute(
+        "SELECT outcome, metadata, ended_at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?", (task_id, LINK_DEATH_LIMIT + 1)).fetchall()
+    for row in rows:
+        try:
+            meta = json.loads(row["metadata"] or "{}")
+        except (ValueError, TypeError):
+            meta = {}
+        link_death = isinstance(meta, dict) and (
+            meta.get("failure_class") == "infrastructure" or meta.get("link_death_demoted") is True)
+        if row["outcome"] != "crashed" or not link_death or float(row["ended_at"] or 0) < reset_at:
+            break
+        count += 1
+    return count

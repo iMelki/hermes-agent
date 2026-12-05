@@ -442,3 +442,296 @@ def test_the_worker_client_exits_69_for_owner_silent_and_1_otherwise(monkeypatch
     _submit_env(monkeypatch, tmp_path)
     monkeypatch.setattr(kanban_worker_client, "run", refused)
     assert kanban_worker_client._submit() == 1  # the text alone never classifies
+
+
+# --- review findings (CTO CHANGES at 7157547a78) ---------------------------------------------------------
+
+_BAD_STREAKS = ['"x"', "10000000", "1000000000.0", "1e9", "-1", "true", "null", "[]", "2.5", "17", "NaN"]
+
+
+def _write_record(board, **fields):
+    record = {"state": "paused", "code": "handshake_timeout", "since": time.time() - 3600, "streak": 1,
+              "tasks": ["t_link"], **fields}
+    board.pause_file().write_text(json.dumps(record), encoding="utf-8")
+
+
+def _raw_record(board, since, streak, state="paused", extra=""):
+    board.pause_file().write_text(
+        f'{{"state": "{state}", "code": "handshake_timeout", "since": {since}, "streak": {streak}, '
+        f'"tasks": []{extra}}}', encoding="utf-8")
+
+
+@pytest.mark.parametrize("streak", _BAD_STREAKS)
+def test_a_bad_streak_in_the_pause_file_never_raises_or_burns_cpu(board, monkeypatch, streak):
+    _raw_record(board, 1, streak)
+    started = time.process_time()
+    verdict = pause.check_pause(board.conn, probe=lambda: False, now=time.time())
+    assert verdict == "owner_link:unknown"  # a malformed record is "paused, unknown"
+    assert time.process_time() - started < 1.0
+    assert pause.pause_seconds(streak if streak.lstrip("-").isdigit() else 1) <= pause._MAX_PAUSE_S
+
+
+@pytest.mark.parametrize("streak", _BAD_STREAKS)
+def test_dispatch_ticks_continue_and_the_bad_record_clears_itself(board, monkeypatch, streak):
+    _raw_record(board, 1, streak)
+    monkeypatch.setattr(pause, "_PROBE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(pause, "owner_link_healthy", lambda: False)
+    started = time.process_time()
+    for _ in range(3):
+        assert board.tick().owner_link_paused == "owner_link:unknown"  # ticks keep running, no exception
+    assert time.process_time() - started < 2.0
+    monkeypatch.setattr(pause, "owner_link_healthy", lambda: True)
+    assert board.tick().owner_link_paused is None
+    clean = json.loads(board.pause_file().read_text())
+    assert clean["state"] == "clear" and isinstance(clean["streak"], int) and 0 <= clean["streak"] <= pause._MAX_STREAK
+
+
+@pytest.mark.parametrize("cleared_at", ['"yesterday"', "1e999", "true", "[]"])
+def test_a_bad_cleared_at_never_raises_and_reads_as_paused_unknown(board, cleared_at):
+    _raw_record(board, 1, 1, state="clear", extra=f', "cleared_at": {cleared_at}')
+    assert pause.check_pause(board.conn, probe=lambda: False, now=time.time()) == "owner_link:unknown"
+
+
+@pytest.mark.parametrize("streak", _BAD_STREAKS)
+def test_enter_pause_records_a_pause_over_a_bad_streak(board, streak):
+    _raw_record(board, 1, streak)
+    started = time.process_time()
+    record = pause.enter_pause(board.conn, code="handshake_timeout", task_ids=["t_new"], now=time.time())
+    assert time.process_time() - started < 1.0
+    assert record["state"] == "paused" and 1 <= record["streak"] <= pause._MAX_STREAK
+    assert json.loads(board.pause_file().read_text())["state"] == "paused"
+    assert pause.check_pause(board.conn, probe=lambda: True, now=time.time()) == "owner_link:handshake_timeout"
+
+
+@pytest.mark.parametrize("cleared_at", ['"yesterday"', "1e999", "true"])
+def test_enter_pause_records_a_pause_over_a_bad_cleared_at(board, cleared_at):
+    _raw_record(board, 1, 1, state="clear", extra=f', "cleared_at": {cleared_at}')
+    record = pause.enter_pause(board.conn, code="receipt_timeout", task_ids=["t_new"], now=time.time())
+    assert record["state"] == "paused" and record["streak"] >= 1
+    assert json.loads(board.pause_file().read_text())["state"] == "paused"
+
+
+def test_a_failing_read_never_stops_enter_pause(board, monkeypatch):
+    monkeypatch.setattr(pause, "_read", lambda conn: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(pause, "_write", lambda conn, record: pause._memory.update({"w": record}))
+    record = pause.enter_pause(board.conn, code="handshake_timeout", task_ids=["t"], now=5.0)
+    assert record["state"] == "paused" and pause._memory["w"] is record
+
+
+@pytest.mark.parametrize("since", ["31536000000.0", "1e308", "9007199254740993"])
+def test_a_future_since_probes_instead_of_holding_forever(board, since):
+    now = time.time()
+    _raw_record(board, since, 1)
+    probes = []
+    verdict = pause.check_pause(board.conn, probe=lambda: probes.append(1) or True, now=now)
+    assert probes == [1] and verdict is None  # the probe ran and the pause cleared
+    assert json.loads(board.pause_file().read_text())["state"] == "clear"
+
+
+def test_a_year_ahead_since_is_a_year_ahead_of_now(board):
+    now = time.time()
+    _raw_record(board, now + 365 * 86400, 1)
+    probes = []
+    assert pause.check_pause(board.conn, probe=lambda: probes.append(1) or False, now=now) == "owner_link:handshake_timeout"
+    assert probes == [1]  # unhealthy: held, but the probe DID run
+    held = json.loads(board.pause_file().read_text())
+    assert held["since"] <= now  # normalised to now, so the minimum hold now counts down from here
+    assert pause.check_pause(board.conn, probe=lambda: pytest.fail("probe inside the interval"), now=now + 1) \
+        == "owner_link:handshake_timeout"
+    assert pause.check_pause(board.conn, probe=lambda: True, now=now + 61) is None
+
+
+def test_a_far_future_since_never_holds_beyond_the_maximum(board):
+    now = time.time()
+    _raw_record(board, 1e308, 16)
+    assert pause.pause_seconds(16) == pause._MAX_PAUSE_S == 1800.0
+    # skewed: the probe runs at once; unhealthy keeps the hold, counted from now, and never above the maximum
+    assert pause.check_pause(board.conn, probe=lambda: False, now=now) == "owner_link:handshake_timeout"
+    assert pause.check_pause(board.conn, probe=lambda: pytest.fail("held"), now=now + 1799) == "owner_link:handshake_timeout"
+    assert pause.check_pause(board.conn, probe=lambda: True, now=now + 1801) is None
+
+
+def test_a_small_clock_skew_still_holds_the_minimum_pause(board):
+    now = time.time()
+    _raw_record(board, now + 30, 1)  # inside the skew allowance: an ordinary fresh pause
+    assert pause.check_pause(board.conn, probe=lambda: pytest.fail("probed too early"), now=now) \
+        == "owner_link:handshake_timeout"
+
+
+def test_a_future_since_dry_run_does_not_rewrite_the_record(board):
+    now = time.time()
+    _raw_record(board, 1e308, 1)
+    before = board.pause_file().read_bytes()
+    assert pause.check_pause(board.conn, probe=lambda: True, now=now, dry_run=True) is None
+    assert board.pause_file().read_bytes() == before
+
+
+# --- one bad card cannot pause the board forever ---------------------------------------------------------
+
+def _clear_the_pause(board, monkeypatch):
+    """The owner answers a health probe again: the board's pause lifts (the patches end with this call)."""
+    with monkeypatch.context() as local:
+        local.setattr(pause, "_MIN_PAUSE_S", 0.0)
+        local.setattr(pause, "_PROBE_INTERVAL_S", 0.0)
+        local.setattr(pause, "owner_link_healthy", lambda: True)
+        assert board.tick().owner_link_paused is None
+
+
+def _oversized_frame_death(tmp_path, monkeypatch):
+    """A card whose request exceeds the owner's frame limit: the REAL worker RPC against a REAL websocket
+    server that closes on the oversized frame; returns the worker_lost payload the owner books."""
+    import threading
+    from types import SimpleNamespace
+
+    from websockets.sync.server import serve
+
+    from agent.managed_worker import failure_frame
+    from agent.runtime_session_store import WorkerRPC
+    from gateway.session_managed_worker import owner_link_failure_frame
+
+    def handler(ws):
+        try:
+            for _ in ws:
+                pass
+        except Exception:
+            pass
+
+    server = serve(handler, "127.0.0.1", 0, max_size=1024, subprotocols=["p"])
+    port = server.socket.getsockname()[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr("hermes_cli.gateway_runtime.discover_gateway_endpoint", lambda home, timeout: SimpleNamespace(
+        state="ready", endpoint=SimpleNamespace(control_home=None)))
+    monkeypatch.setattr("hermes_cli.gateway_runtime_discovery.query_identify", lambda home, timeout: {"pid": -1})
+    monkeypatch.setattr("hermes_cli.gateway_client._session_ticket", lambda *a, **k: "ticket")
+    monkeypatch.setattr("hermes_cli.gateway_client.gateway_ws_target", lambda endpoint, ticket: (f"ws://127.0.0.1:{port}", ["p"]))
+    try:
+        rpc = WorkerRPC(tmp_path, timeouts=(5.0, 5.0))
+        with pytest.raises(Exception) as caught: 
+            rpc("worker.persist", blob="x" * 4096)
+    finally:
+        server.shutdown()
+    frame = {"type": "error", **failure_frame(caught.value)}
+    code = owner_link_failure_frame(frame)
+    assert code == "link_closed", frame
+    return {"reason": "managed_worker_failed", "failure_class": "infrastructure", "failure_code": code}
+
+
+def _rerun(board, tid, lost):
+    """The card is respawned (history and strikes kept) and its new worker dies on the link again."""
+    failures = board.state(tid)["consecutive_failures"]
+    board.conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+    board.running(tid, lost=lost)
+    board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = ?", (failures, tid))
+    board.conn.commit()
+
+
+def test_a_card_that_kills_its_link_every_run_ends_blocked_not_pausing_the_board_forever(
+        board, monkeypatch, tmp_path, caplog):
+    """End to end: the real worker RPC dies on an oversized frame, the owner books the structured frame, and
+    the card keeps doing it on every run. Three free pauses, then ordinary crashes: strikes, no pause."""
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    board.running("t_big", lost=lost)
+    for death in (1, 2, 3):
+        res = board.tick(failure_limit=2)  # inside the minimum pause: no probe yet
+        assert res.infrastructure_requeued == ["t_big"] and res.owner_link_paused, death
+        assert board.state("t_big")["consecutive_failures"] == 0
+        _clear_the_pause(board, monkeypatch)
+        _rerun(board, "t_big", lost)
+    res = board.tick(failure_limit=2)  # the 4th, with a healthy owner in between each
+    assert res.infrastructure_requeued == [] and res.owner_link_paused is None
+    assert board.state("t_big")["consecutive_failures"] == 1
+    assert "died on the gateway owner link 4 times in a row" in caplog.text and "t_big" in caplog.text
+    _rerun(board, "t_big", lost)
+    res = board.tick(failure_limit=2)  # the 5th: another strike, which trips the card's own limit
+    assert res.owner_link_paused is None
+    assert board.state("t_big")["status"] == "blocked" and board.events("t_big", "gave_up")
+    assert board.events("t_big", "crashed")[-1]["link_death_demoted"] is True
+
+
+def test_a_healthy_card_is_unaffected_while_another_card_is_demoted(board, monkeypatch, tmp_path):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    _board_with_history(board, "t_big", 3, lost)
+    board.running("t_other", lost=lost)
+    res = board.tick(failure_limit=2)
+    assert res.infrastructure_requeued == ["t_other"]  # the first-time victim stays strike-free
+    assert board.state("t_other")["consecutive_failures"] == 0
+    assert board.state("t_big")["consecutive_failures"] == 1
+    assert res.owner_link_paused  # the other card's death still pauses the board
+
+
+def _link_deaths(board, tid, n, lost, ended_start=None):
+    """*n* finished, no-strike owner-link death runs already on the card's history."""
+    ended = ended_start or (NOW - 1000)
+    for i in range(n):
+        board.conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+            "VALUES (?, 'fan', 'crashed', ?, ?, 'crashed', ?)",
+            (tid, ended + i * 10 - 5, ended + i * 10,
+             json.dumps({"failure_class": "infrastructure", "failure_code": "link_closed"})))
+    board.conn.commit()
+
+
+def _board_with_history(board, tid, deaths, lost, **kw):
+    """A card with *deaths* earlier link deaths on record, now running with a new link death."""
+    board.running(tid, lost=lost, **kw)
+    _link_deaths(board, tid, deaths, lost)
+
+
+def test_the_fourth_link_death_in_a_row_is_an_ordinary_crash(board, monkeypatch, tmp_path, caplog):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    _board_with_history(board, "t_big", 3, lost)
+    res = board.tick(failure_limit=2)
+    state = board.state("t_big")
+    assert res.infrastructure_requeued == []
+    assert state["consecutive_failures"] == 1  # a strike, as for any crash
+    assert res.owner_link_paused is None  # and this death does not pause the board
+    assert "died on the gateway owner link 4 times in a row" in caplog.text and "t_big" in caplog.text
+    crashed = board.events("t_big", "crashed")[-1]
+    assert "failure_class" not in crashed and crashed["link_death_demoted"] is True
+
+
+def test_three_link_deaths_are_still_free(board, monkeypatch, tmp_path):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    _board_with_history(board, "t_big", 2, lost)
+    res = board.tick(failure_limit=2)
+    assert res.infrastructure_requeued == ["t_big"] and board.state("t_big")["consecutive_failures"] == 0
+    assert res.owner_link_paused
+
+
+def test_a_success_on_the_card_resets_its_link_death_count(board, monkeypatch, tmp_path):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    board.running("t_big", lost=lost)
+    _link_deaths(board, "t_big", 2, lost, ended_start=NOW - 3000)
+    board.conn.execute(  # a completed run in between
+        "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) "
+        "VALUES ('t_big', 'fan', 'done', ?, ?, 'completed')", (NOW - 2000, NOW - 1990))
+    _link_deaths(board, "t_big", 2, lost, ended_start=NOW - 1000)
+    board.conn.commit()
+    res = board.tick(failure_limit=2)
+    assert res.infrastructure_requeued == ["t_big"]  # only 2 deaths since the success: still free
+    assert board.state("t_big")["consecutive_failures"] == 0
+
+
+def test_an_unhealthy_probe_resets_every_cards_link_death_count(board, monkeypatch, tmp_path):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    pause.enter_pause(board.conn, code="link_closed", task_ids=["t_big"], now=NOW - 500)
+    board.running("t_big", lost=lost)
+    _link_deaths(board, "t_big", 3, lost, ended_start=NOW - 1000)  # three deaths, all before the probe
+    assert pause.check_pause(board.conn, probe=lambda: False, now=NOW) == "owner_link:link_closed"
+    assert pause.link_death_reset_at(board.conn) == NOW
+    res = board.tick(failure_limit=2)
+    assert res.infrastructure_requeued == ["t_big"]  # the stalled owner, not the card: still strike-free
+    assert board.state("t_big")["consecutive_failures"] == 0
+
+
+def test_the_link_death_history_ignores_other_cards_and_other_outcomes(board, monkeypatch, tmp_path):
+    lost = _oversized_frame_death(tmp_path, monkeypatch)
+    board.running("t_a", lost=lost)
+    board.running("t_b", lost=lost)
+    _link_deaths(board, "t_b", 3, lost)
+    assert pause.link_deaths_before(board.conn, "t_a") == 0
+    assert pause.link_deaths_before(board.conn, "t_b") == 3
+    board.conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                       "VALUES ('t_b', 'fan', 'crashed', ?, ?, 'crashed', '{}')", (NOW - 5, NOW - 4))  # an ordinary crash
+    board.conn.commit()
+    assert pause.link_deaths_before(board.conn, "t_b") == 0
