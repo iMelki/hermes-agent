@@ -562,12 +562,27 @@ def _stopped_before_spawn(authority, ref, row):
     return True
 
 
-def _record_lost_attempt(authority, policy, exc, reason, scope):
+def owner_link_failure_frame(frame):
+    """The worker's structured owner-link failure code from its error frame, else None.
+
+    Exactly ``{'type': 'error', 'reason': 'managed_worker_failed', 'failure_class': 'infrastructure',
+    'code': <OWNER_LINK_CODES>}``: anything else is not this frame (and stays an invalid frame)."""
+    from agent.runtime_session_store import OWNER_LINK_CODES
+    if (isinstance(frame, dict) and set(frame) == {'type', 'reason', 'failure_class', 'code'}
+            and frame['type'] == 'error' and frame['reason'] == 'managed_worker_failed'
+            and frame['failure_class'] == 'infrastructure'
+            and isinstance(frame['code'], str) and frame['code'] in OWNER_LINK_CODES):
+        return frame['code']
+    return None
+
+
+def _record_lost_attempt(authority, policy, exc, reason, scope, *, infrastructure=None):
     """Start the board disposition (``worker_lost``) for a lost Kanban card attempt; the task, or None.
 
     A worker that dies in ``worker.adopt`` never writes ``worker_bound``/``worker_result``, so
     without it the card's run learns nothing from its own loss. A deliberate Stop or a
     superseded generation is not a loss. Tracked, so retirement joins the write.
+    ``infrastructure`` is the worker's owner-link failure code (``owner_link_failure_frame``).
     """
     if (not getattr(policy, 'kanban_json', None) or isinstance(exc, asyncio.CancelledError)
             or reason in ('managed_worker_stopped', 'stale_generation')):
@@ -575,7 +590,8 @@ def _record_lost_attempt(authority, policy, exc, reason, scope):
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
     return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason,
-                                                               pid=(scope or {}).get('pid'), bound=scope is not None)))
+                                                               pid=(scope or {}).get('pid'), bound=scope is not None,
+                                                               infrastructure=infrastructure)))
 
 
 async def _settle_lost(authority, row, scope, recording):
@@ -710,6 +726,7 @@ async def execute_managed(authority, ref, row, policy):
     authority.adopt_agent(ref.session_id, row['generation'], worker)
     accepted = usage = None
     scope = None
+    infrastructure = None
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
         # identity (alive, same birth, descends from the handle) before reserving for it.
@@ -737,6 +754,10 @@ async def execute_managed(authority, ref, row, policy):
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
             if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+                raise AuthorityRefusal('managed_worker_failed')
+            if (link_failure := owner_link_failure_frame(frame)) is not None:
+                # The worker lost its link to this owner (#2929): infrastructure, not the card's work.
+                infrastructure = link_failure
                 raise AuthorityRefusal('managed_worker_failed')
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
@@ -778,9 +799,11 @@ async def execute_managed(authority, ref, row, policy):
                 # Stopped before the child ever received its bootstrap: nothing executed, so
                 # this settles like an ordinary interrupted turn (the finally kills the child).
                 return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
-            _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound: a late note is dropped, never misbooked
+            _record_lost_attempt(authority, policy, exc, reason, scope,  # nothing bound: a late note is dropped, never misbooked
+                                 infrastructure=infrastructure)
             raise
-        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
+        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope,
+                                                                       infrastructure=infrastructure))
         live = authority.sessions[ref.session_id]
         with live.event_stream.lock:
             live.controls.snapshot(ref.session_id, None)

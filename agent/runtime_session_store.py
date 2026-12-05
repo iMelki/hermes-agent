@@ -13,9 +13,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import math
 import queue
+import random
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,88 @@ def apply_row_annotations(messages, annotations):
 
 class WorkerPersistenceError(RuntimeError):
     pass
+
+
+# The owner link's two budgets (#2929): the WebSocket opening handshake and the receipt of one RPC
+# reply. Today's values are the defaults; ``managed_worker.owner_handshake_timeout_seconds`` and
+# ``managed_worker.owner_rpc_timeout_seconds`` override them. An invalid value (bool, non-number,
+# non-finite, below the floor, above the ceiling) falls back to the default, never to 0 or "no timeout".
+DEFAULT_HANDSHAKE_TIMEOUT_S = 5.0
+DEFAULT_RPC_TIMEOUT_S = 20.0
+_TIMEOUT_FLOOR_S = 1.0
+_HANDSHAKE_CEILING_S = 120.0
+_RPC_CEILING_S = 600.0
+
+# RPC methods the owner settles idempotently, so a lost link may resend them: ``worker.register``
+# returns the identical existing row and ``worker.adopt`` re-owns the same execution under the same
+# epoch (persistence/workers/executions.py). Every other method, ``worker.persist`` included, is
+# never resent here (its outbox journal owns its own retry).
+IDEMPOTENT_RPC_METHODS = frozenset({'worker.register', 'worker.adopt'})
+MAX_IDEMPOTENT_RETRIES = 2
+_RETRY_BASE_S = 0.5
+_RETRY_CAP_S = 2.0
+
+# Structured owner-link failure codes (``OwnerLinkError.code``); the board books them as infrastructure.
+OWNER_LINK_CODES = frozenset({'handshake_timeout', 'receipt_timeout', 'owner_unavailable', 'link_closed'})
+
+
+class OwnerLinkError(WorkerPersistenceError):
+    """The link to the owner failed (infrastructure), not the work: a handshake or receipt that
+    ran out of budget, an owner that was not ready, or a link that closed under a call. ``code`` is
+    one of :data:`OWNER_LINK_CODES`; callers classify on the type and code, never on message text."""
+    failure_class = 'infrastructure'
+
+    def __init__(self, code):
+        if code not in OWNER_LINK_CODES:
+            raise ValueError(f'unknown owner link code: {code!r}')
+        super().__init__(code)
+        self.code = code
+
+
+def owner_link_failure(exc):
+    """The :class:`OwnerLinkError` that ``exc`` is or was raised from (``__cause__``/``__context__``), else None."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, OwnerLinkError):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _valid_timeout(raw, default, ceiling):
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError, TypeError):
+        return default
+    if not math.isfinite(value) or value < _TIMEOUT_FLOOR_S or value > ceiling:
+        return default
+    return value
+
+
+def resolve_owner_link_timeouts(config=None):
+    """``(handshake_s, rpc_s)`` from the ``managed_worker`` config section; any read or parse error
+    gives the defaults. In a worker the config is the session's frozen copy (bind_worker_policy)."""
+    try:
+        if config is None:
+            from hermes_cli.config import load_config
+            config = load_config()
+        section = config.get('managed_worker') if isinstance(config, dict) else None
+        if not isinstance(section, dict):
+            return DEFAULT_HANDSHAKE_TIMEOUT_S, DEFAULT_RPC_TIMEOUT_S
+        return (_valid_timeout(section.get('owner_handshake_timeout_seconds'), DEFAULT_HANDSHAKE_TIMEOUT_S,
+                               _HANDSHAKE_CEILING_S),
+                _valid_timeout(section.get('owner_rpc_timeout_seconds'), DEFAULT_RPC_TIMEOUT_S, _RPC_CEILING_S))
+    except Exception:  # health: allow BLE001 -- a config failure must never disable or zero a budget
+        return DEFAULT_HANDSHAKE_TIMEOUT_S, DEFAULT_RPC_TIMEOUT_S
+
+
+def _retry_delay(attempt):
+    """Bounded jittered backoff before resend ``attempt`` (1-based): 0.5 s, 1 s, ... capped at 2 s."""
+    base = min(_RETRY_CAP_S, _RETRY_BASE_S * (2 ** (attempt - 1)))
+    return base * random.uniform(0.75, 1.0)
 
 
 def _caller_summary(limit=8):
@@ -109,7 +194,7 @@ class _OwnerLink:
         try:
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
-            raise TimeoutError('worker_receipt_timeout') from None
+            raise OwnerLinkError('receipt_timeout') from TimeoutError('worker_receipt_timeout')
         if isinstance(reply, BaseException):
             raise reply
         return reply
@@ -122,12 +207,15 @@ class WorkerRPC:
     One connection serves every call (serialized by ``lock``, correlated by id); it is
     discovered, identified and ticketed on connect exactly as each call once was.
     """
-    def __init__(self, home):
+    def __init__(self, home, *, timeouts=None):
         self.home = Path(home).resolve()
         self.lock = threading.Lock()
         self.endpoint = None
         self.link = None
         self.request_id = 0
+        self.handshake_timeout, self.rpc_timeout = timeouts or resolve_owner_link_timeouts()
+        logger.info('worker owner link: handshake_timeout=%.1fs rpc_timeout=%.1fs idempotent_retries=%d',
+                    self.handshake_timeout, self.rpc_timeout, MAX_IDEMPOTENT_RETRIES)
 
     def _connection(self):
         if self.link is not None:
@@ -140,14 +228,17 @@ class WorkerRPC:
         from websockets.sync.client import connect
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
-        discovery = discover_gateway_endpoint(self.home, timeout=5)
+        discovery = discover_gateway_endpoint(self.home, timeout=self.handshake_timeout)
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerPersistenceError('owner_unavailable')
+            raise OwnerLinkError('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
-        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
+        try:
+            descriptor = query_identify(control_home_for(self.home, endpoint), timeout=self.handshake_timeout)
+        except (TimeoutError, OSError) as exc:
+            raise OwnerLinkError('handshake_timeout') from exc
         if descriptor.get('pid') == os.getpid():
             raise WorkerPersistenceError('synchronous_self_rpc')
         ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption')
@@ -155,8 +246,14 @@ class WorkerRPC:
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
-                                       max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
+        try:
+            ws = connect(url, subprotocols=protocols, open_timeout=self.handshake_timeout, close_timeout=1,
+                         max_size=8 * 1024 * 1024, proxy=None, ping_interval=None)
+        except TimeoutError as exc:
+            raise OwnerLinkError('handshake_timeout') from exc
+        except OSError as exc:
+            raise OwnerLinkError('owner_unavailable') from exc
+        self.link = _OwnerLink(ws)
         return self.link
 
     def _drop(self):
@@ -179,32 +276,52 @@ class WorkerRPC:
                            method, threading.current_thread().name, _caller_summary())
             raise WorkerPersistenceError('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
+        retries = MAX_IDEMPOTENT_RETRIES if method in IDEMPOTENT_RPC_METHODS else 0
         with self.lock:
-            self.request_id += 1
-            request_id = self.request_id
-            message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
-            try:
-                link = self._connection()
+            attempt = 0
+            while True:
                 try:
-                    link.send(request_id, message)
-                except ConnectionClosed:
-                    # websockets raises this from send only before a complete frame is written (closed
-                    # on entry, or the socket write failed): the owner closed the link after the idle
-                    # check and never saw this request, so redial and send it once more.
-                    self._drop()
-                    link = self._connection()
-                    link.send(request_id, message)
-                response = link.receive(20)
-            except BaseException:
-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
-                self._drop()
-                raise
+                    response = self._call_once(method, params, ConnectionClosed)
+                    break
+                except OwnerLinkError as exc:
+                    if attempt >= retries:
+                        raise
+                    attempt += 1
+                    delay = _retry_delay(attempt)
+                    logger.warning('worker owner link: %s failed (%s); resend %d of %d in %.2fs',
+                                   method, exc.code, attempt, retries, delay)
+                    time.sleep(delay)
             if 'error' in response:
                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
             if method in ('worker.register', 'worker.adopt') and params.get('pid') == os.getpid():
                 global _worker_process
                 _worker_process = True
             return response['result']
+
+    def _call_once(self, method, params, connection_closed):
+        """One request on the (re)dialled link: its reply, or an error. Caller holds ``lock``."""
+        self.request_id += 1
+        request_id = self.request_id
+        message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+        try:
+            link = self._connection()
+            try:
+                link.send(request_id, message)
+            except connection_closed:
+                # websockets raises this from send only before a complete frame is written (closed
+                # on entry, or the socket write failed): the owner closed the link after the idle
+                # check and never saw this request, so redial and send it once more.
+                self._drop()
+                link = self._connection()
+                link.send(request_id, message)
+            return link.receive(self.rpc_timeout)
+        except (connection_closed, OSError) as exc:
+            # Outcome unknown once sent: surface the error; only an idempotent method is resent.
+            self._drop()
+            raise OwnerLinkError('link_closed') from exc
+        except BaseException:
+            self._drop()
+            raise
 
 
 from agent.runtime_session_compression import RuntimeSessionCompressionMixin
@@ -229,6 +346,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
         self.failure = None
+        # The OwnerLinkError code behind a sticky ``failure``, so a later raise keeps the class.
+        self.failure_link_code = None
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -297,6 +416,17 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.scope = candidate['scope']
         self.journal = candidate
 
+    def _set_failure(self, exc):
+        link = owner_link_failure(exc)
+        self.failure = str(exc)
+        self.failure_link_code = link.code if link is not None else None
+
+    def _failure_error(self):
+        """The sticky failure as an exception: an owner-link failure keeps its structured class."""
+        if self.failure_link_code is not None:
+            return OwnerLinkError(self.failure_link_code)
+        return WorkerPersistenceError(self.failure)
+
     def _save(self, journal):
         if self._outbox_owner.closed:
             raise WorkerPersistenceError('outbox_closed')
@@ -315,7 +445,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _apply(self, operation, payload):
         with self.lock:
             if self.failure:
-                raise WorkerPersistenceError(self.failure)
+                raise self._failure_error()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             entry = {'sequence': self.journal['next_sequence'], 'operation': operation, 'payload': payload}
@@ -325,7 +455,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 self._save(candidate)
             except Exception as exc:
-                self.failure = str(exc)
+                self._set_failure(exc)
                 raise
             self.journal = candidate
             return self.retry_pending()[0]
@@ -344,9 +474,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                self.failure = str(exc)
+                self._set_failure(exc)
                 raise
-            self.failure = None
+            self.failure = self.failure_link_code = None
             return results
 
     def adopt(self, epoch):
@@ -356,7 +486,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._save(candidate)
             self.scope = candidate['scope']
             self.journal = candidate
-            self.failure = None
+            self.failure = self.failure_link_code = None
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
@@ -411,7 +541,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
             if self.failure:
-                raise WorkerPersistenceError(self.failure)
+                raise self._failure_error()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             return True
