@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -154,6 +155,9 @@ async def _resume_transcript(authority, ref, snapshot, history, omit):
     return {'messages': [], 'messages_omitted': True, 'message_count': count, 'todo_state': todo_state}
 
 
+_PRECOMPUTED_MATCHES: ContextVar = ContextVar('profile_matches_precomputed', default=None)
+
+
 class AuthorityConnection:
     def __init__(self, authority, transport, identity, *, operator=False):
         self.authority = authority
@@ -202,14 +206,17 @@ class AuthorityConnection:
         value = getattr(self.transport, 'client_identity', None)
         return value if value is not None and client_problem(value) is None else None
 
-    def _sibling_for(self, profile, matching=None):
+    def _sibling_for(self, profile):
         """Connection bound to the sibling authority a ``profile`` param names, or None for our own
         home. Only a host-scoped grant (the Desktop's shared-primary socket, the dashboard gate)
         reaches a sibling; a profile-bound ticket naming any other profile is a mismatch, exactly
         like a profile nobody here serves. Never a fallback, never a rewritten profile_id.
 
-        ``matching``: the profile ids *profile* resolves to, computed off the loop by ``dispatch``
-        (``_sibling_candidates``); without it the paths are resolved here (sync callers only)."""
+        ``dispatch`` resolves the candidate homes off the loop first and hands the answer over in
+        ``_PRECOMPUTED_MATCHES`` (a context variable, so concurrent frames never see each other's);
+        without it the paths are resolved here (sync callers only)."""
+        precomputed = _PRECOMPUTED_MATCHES.get()
+        matching = precomputed[1] if precomputed is not None and precomputed[0] == profile else None
         if matching is None:
             from hermes_cli.profiles import profile_matches_home
 
@@ -363,7 +370,11 @@ class AuthorityConnection:
                 # ws.py -> dispatch -> _sibling_for -> profile_matches_home -> ntpath.realpath).
                 from gateway.loop_offload import matching_profile_ids
                 matching = await matching_profile_ids(profile, self._sibling_candidates())
-                routed = self._sibling_for(profile, matching)
+                token = _PRECOMPUTED_MATCHES.set((profile, matching))
+                try:
+                    routed = self._sibling_for(profile)
+                finally:
+                    _PRECOMPUTED_MATCHES.reset(token)
             except AuthorityRefusal as exc:
                 _log_refusal(getattr(self.actor, 'profile_id', None), method, exc)
                 return {'jsonrpc': '2.0', 'id': rid, 'error': {
