@@ -337,13 +337,18 @@ _CHILD = textwrap.dedent('''
 def test_exit_cleanly_survives_a_daemon_thread_blocked_on_stdin(tmp_path, code):
     script = tmp_path / 'child.py'
     script.write_text(_CHILD.format(repo=str(REPO), code=code))
-    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    # stdin stays open (no communicate()) so the child's reader is still blocked in readline when
+    # it exits: that is the state the interpreter's finalization aborted on.
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
     try:
-        _out, err = proc.communicate(timeout=60)
+        proc.wait(timeout=60)
+        err = proc.stderr.read()
     finally:
         if proc.poll() is None:
             proc.kill()
+        proc.stdin.close()
+        proc.stderr.close()
     text = err.decode(errors='replace')
     assert 'Fatal Python error' not in text and '_enter_buffered_busy' not in text
     assert 'logged-before-exit' in text and 'atexit-ran' in text
