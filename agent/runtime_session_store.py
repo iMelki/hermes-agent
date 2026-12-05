@@ -70,7 +70,10 @@ _RETRY_BASE_S = 0.5
 _RETRY_CAP_S = 2.0
 
 # Structured owner-link failure codes (``OwnerLinkError.code``); the board books them as infrastructure.
-OWNER_LINK_CODES = frozenset({'handshake_timeout', 'receipt_timeout', 'owner_unavailable', 'link_closed'})
+# ``owner_silent``: a kanban worker client whose owner stayed silent for its whole wait (exit
+# ``KANBAN_OWNER_LINK_EXIT_CODE``, hermes_cli/kanban_worker_client.py).
+OWNER_LINK_CODES = frozenset({'handshake_timeout', 'receipt_timeout', 'owner_unavailable', 'link_closed',
+                              'owner_silent'})
 
 
 class OwnerLinkError(WorkerPersistenceError):

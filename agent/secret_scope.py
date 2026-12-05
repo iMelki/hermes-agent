@@ -360,6 +360,9 @@ def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
             _ENV_FILE_CACHE.clear()
         else:
             _ENV_FILE_CACHE.pop(str(env_path), None)
+    # A known .env write: the gateway's per-profile sweep cache drops that home too (#2929).
+    from hermes_cli.profile_file_events import notify_profile_files_changed
+    notify_profile_files_changed(None if env_path is None else Path(env_path).parent)
 
 
 def _decode_env_bytes(raw: bytes) -> str:

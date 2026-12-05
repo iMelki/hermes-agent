@@ -343,3 +343,102 @@ def test_the_crash_class_reads_only_structured_evidence():
     dead.event_payload["worker_lost"] = {"reason": "invalid_worker_result"}
     assert kbd._crash_error_class(dead) == "worker_lost:invalid_worker_result"
     assert kbd._crash_error_class(kbd._DeadWorker("signaled", 9, "pid 1 killed by signal 9", "crashed", {})) == "signal:9"
+
+
+# --- owner silent (#2929 run 511): the worker client's exit code is the class -----------------------------
+
+def test_the_owner_silent_exit_code_is_its_own_kind():
+    assert kb.KANBAN_OWNER_LINK_EXIT_CODE == 69
+    assert kbd._exit_code_kind(69) == ("owner_link", 69)
+    assert kbd._exit_code_kind(1) == ("nonzero_exit", 1)
+
+
+def test_an_owner_silent_exit_books_infrastructure_not_a_crash():
+    dead = kbd._classify_dead_worker_exit(4242, "host:1", 69)
+    assert dead.infrastructure == "owner_silent" and dead.kind == "owner_link"
+    assert dead.event_payload["failure_class"] == "infrastructure"
+    assert dead.event_payload["failure_code"] == "owner_silent"
+    assert not dead.rate_limited and not dead.terminal_provider
+
+
+def test_an_owner_silent_worker_costs_no_strike_pauses_and_alerts(board, caplog):
+    run_id = board.running("t_silent", max_retries=1)
+    pid = board.state("t_silent")["worker_pid"]
+    kbd._recent_worker_exits[pid] = (69 << 8, time.time())
+    try:
+        res = board.tick(failure_limit=1)
+    finally:
+        kbd._recent_worker_exits.pop(pid, None)
+    state = board.state("t_silent")
+    assert state["status"] == "ready" and state["consecutive_failures"] == 0
+    assert board.events("t_silent", "gave_up") == [] and res.auto_blocked == []
+    assert res.infrastructure_requeued == ["t_silent"]
+    meta = json.loads(board.run(run_id)["metadata"])
+    assert meta["failure_class"] == "infrastructure" and meta["failure_code"] == "owner_silent"
+    assert res.owner_link_paused == "owner_link:owner_silent"
+    assert "kanban dispatch PAUSED" in caplog.text and "owner_silent" in caplog.text
+
+
+def test_three_owner_silent_cards_never_trip_the_systemic_breaker(board):
+    pids = []
+    for tid in ("t_s1", "t_s2", "t_s3"):
+        board.running(tid, max_retries=1)
+        pid = board.state(tid)["worker_pid"]
+        pids.append(pid)
+        kbd._recent_worker_exits[pid] = (69 << 8, time.time())
+    try:
+        res = board.tick(failure_limit=3)
+    finally:
+        for pid in pids:
+            kbd._recent_worker_exits.pop(pid, None)
+    assert sorted(res.infrastructure_requeued) == ["t_s1", "t_s2", "t_s3"] and res.auto_blocked == []
+    assert all(board.state(t)["consecutive_failures"] == 0 for t in ("t_s1", "t_s2", "t_s3"))
+
+
+@pytest.mark.asyncio
+async def test_the_worker_client_marks_an_owner_silent_failure_structurally(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+
+    from hermes_cli import gateway_client, kanban_worker_client
+
+    @asynccontextmanager
+    async def never_answers():
+        raise gateway_client.GatewayClientError("Gateway connection failed; no local fallback")
+        yield  # pragma: no cover
+
+    async def no_sleep(_seconds):
+        return None
+    monkeypatch.setattr(gateway_client, "connect_gateway", never_answers)
+    monkeypatch.setattr(kanban_worker_client.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(kanban_worker_client, "OWNER_WAIT_S", 0.0)
+    import hermes_cli.gateway_owner_restart as restart
+    monkeypatch.setattr(restart, "restartable", lambda exc: True)
+    monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+    with pytest.raises(gateway_client.GatewayClientError) as raised:
+        await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
+    assert getattr(raised.value, "owner_link_code", None) == kanban_worker_client.OWNER_SILENT
+    assert str(raised.value).startswith("Kanban owner silent for")
+
+
+def _submit_env(monkeypatch, tmp_path):
+    for key, value in {"HERMES_KANBAN_BOARD": "default", "HERMES_KANBAN_TASK": "t1", "HERMES_KANBAN_RUN_ID": "1",
+                       "HERMES_KANBAN_CLAIM_LOCK": "h:1", "HERMES_KANBAN_DB": str(tmp_path / "k.db")}.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_the_worker_client_exits_69_for_owner_silent_and_1_otherwise(monkeypatch, tmp_path):
+    from hermes_cli import gateway_client, kanban_worker_client
+
+    async def silent(params, board_db):
+        err = gateway_client.GatewayClientError("Kanban owner silent for 181s: Gateway connection failed; no local fallback")
+        err.owner_link_code = kanban_worker_client.OWNER_SILENT
+        raise err
+
+    async def refused(params, board_db):
+        raise gateway_client.GatewayClientError("Kanban owner silent for 181s: same text, no structured mark")
+    _submit_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(kanban_worker_client, "run", silent)
+    assert kanban_worker_client._submit() == 69
+    _submit_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(kanban_worker_client, "run", refused)
+    assert kanban_worker_client._submit() == 1  # the text alone never classifies

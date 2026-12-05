@@ -452,6 +452,16 @@ def _reset_foreground_exit_fence():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_profile_fs_cache():
+    """Each test starts with an empty gateway profile sweep cache (gateway/profile_fs_cache.py):
+    a test that rewrites a profile file by hand must not read the previous test's 30 s entry."""
+    yield
+    module = sys.modules.get("gateway.profile_fs_cache")
+    if module is not None:
+        module.reset_profile_fs_cache()
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_kanban_memory_guard(request, monkeypatch):
     """Pin the kanban dispatcher's memory guard to "no data" for every test.
 
