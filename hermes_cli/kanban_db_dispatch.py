@@ -264,6 +264,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("rate_limited", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
+    if code == _kb.KANBAN_OWNER_LINK_EXIT_CODE:
+        return ("owner_link", code)
     return ("nonzero_exit", code)
 
 
@@ -1153,6 +1155,17 @@ def _classify_dead_worker_exit(
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
+        )
+    if kind == "owner_link":
+        # The worker client's gateway owner never answered within its owner wait (#2929 run 511):
+        # the class is the exit code, never the log text. No strike; the board pauses spawns.
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} exited: the gateway owner stayed silent (owner link) — requeued without a strike",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "exit_code": code,
+             "failure_class": "infrastructure", "failure_code": "owner_silent"},
+            infrastructure="owner_silent",
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential

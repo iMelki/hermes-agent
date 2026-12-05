@@ -312,12 +312,20 @@ async def async_owner_scope(authority):
         with owner_scope(authority):  # the launch scope (frozen sources) or nullcontext: no profile files
             yield
         return
-    prepared = await asyncio.to_thread(_prepare_owner_scope, home)
+    # Swept on the profile-fs executor, at most once per TTL per profile, dropped on a known write
+    # (#2929). A late sweep keeps the loop serving; this request alone waits for it (it must not
+    # run outside its owner's scope), and a previous sweep is used meanwhile.
+    from gateway.profile_fs_cache import profile_fs_cache
+    prepared = (await profile_fs_cache().settle(('owner_scope', str(home)),
+                                                lambda: _prepare_owner_scope(home))).value
     if prepared is None:
         yield
         return
     from gateway.run import _profile_runtime_scope
     secrets, terminal = prepared
+    # Shared by every request within the TTL: each binds its own copies.
+    secrets = dict(secrets) if secrets is not None else None
+    terminal = dict(terminal) if isinstance(terminal, dict) else terminal
     with _profile_runtime_scope(home, secrets, prepared_terminal_scope=terminal):
         yield
 

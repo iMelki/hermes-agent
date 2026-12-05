@@ -314,6 +314,12 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "the gateway owner stayed silent for the whole owner wait" (``Kanban owner silent
+# for Ns: Gateway connection failed; no local fallback``, #2929 run 511): infrastructure, not the
+# card's fault. Requeued with no strike and the board's spawns pause until the owner answers
+# (``kanban_owner_link_pause``). 69 == BSD EX_UNAVAILABLE.
+KANBAN_OWNER_LINK_EXIT_CODE = 69
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""

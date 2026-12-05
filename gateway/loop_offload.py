@@ -9,15 +9,28 @@ them here instead of calling ``hermes_cli.profiles.profile_matches_home`` inline
 """
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import Iterable
 
 
+def _pending(name):
+    from persistence.core.errors import AuthorityRefusal
+    # Retryable, never a verdict: the lookup is late, not negative (a stale "no" must not refuse).
+    return AuthorityRefusal('runtime_draining', field='profile', detail='the profile lookup is slow; retry')
+
+
 async def profile_matches_home_off_loop(name, home) -> bool:
-    """``profile_matches_home(name, home)`` computed in a worker thread."""
+    """``profile_matches_home(name, home)``: swept off the loop, cached for the TTL
+    (``gateway.profile_fs_cache``). A late sweep with no earlier answer raises a retryable
+    ``runtime_draining`` refusal instead of guessing."""
+    from gateway.profile_fs_cache import profile_fs_cache
     from hermes_cli.profiles import profile_matches_home
-    return await asyncio.to_thread(profile_matches_home, name, Path(home))
+    home = Path(home)
+    result = await profile_fs_cache().get(('profile_match', None, str(name), str(home)),
+                                          lambda: profile_matches_home(name, home))
+    if not result.known:
+        raise _pending(name)
+    return bool(result.value)
 
 
 def _matching_ids(name, profile_ids) -> frozenset:
@@ -26,5 +39,12 @@ def _matching_ids(name, profile_ids) -> frozenset:
 
 
 async def matching_profile_ids(name, profile_ids: Iterable[str]) -> frozenset:
-    """The ids among *profile_ids* whose home *name* refers to, resolved in ONE worker thread."""
-    return await asyncio.to_thread(_matching_ids, name, tuple(dict.fromkeys(str(pid) for pid in profile_ids)))
+    """The ids among *profile_ids* whose home *name* refers to, resolved in ONE off-loop sweep
+    (cached for the TTL). A late sweep with no earlier answer raises a retryable refusal."""
+    from gateway.profile_fs_cache import profile_fs_cache
+    ids = tuple(dict.fromkeys(str(pid) for pid in profile_ids))
+    result = await profile_fs_cache().get(('profile_match_set', None, str(name), ids),
+                                          lambda: _matching_ids(name, ids))
+    if not result.known:
+        raise _pending(name)
+    return result.value
