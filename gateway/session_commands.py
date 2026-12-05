@@ -371,11 +371,11 @@ async def observe_command(connection, ref, params):
     ``pre_command`` fires here, in the session's profile, after the reply: the client never waits on a
     plugin and never loads one. Plain data only (the command name as typed and its arguments)."""
     from hermes_cli.commands import resolve_command
-    from hermes_cli.profiles import profile_matches_home
+    from gateway.loop_offload import profile_matches_home_off_loop
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
     name, arg = _parse(params, True)
-    if params.get('profile') and not profile_matches_home(params['profile'], Path(authority.profile_id)):
+    if params.get('profile') and not await profile_matches_home_off_loop(params['profile'], Path(authority.profile_id)):
         raise AuthorityRefusal('profile_mismatch')
     definition = resolve_command(name)
     if definition is None:
@@ -424,9 +424,9 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     authority.authorize(actor, ref, 'session:read')
     name, arg = _parse(params, dispatch)
     from hermes_cli.commands import resolve_command
-    from hermes_cli.profiles import profile_matches_home
+    from gateway.loop_offload import profile_matches_home_off_loop
     home = Path(authority.profile_id)
-    if params.get('profile') and not profile_matches_home(params['profile'], home):
+    if params.get('profile') and not await profile_matches_home_off_loop(params['profile'], home):
         raise AuthorityRefusal('profile_mismatch')
 
     from gateway.run import _profile_runtime_scope

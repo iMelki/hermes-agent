@@ -1,0 +1,30 @@
+"""Filesystem checks a gateway coroutine needs, run in a worker thread (#2929).
+
+Every sampled ``loop stalled >10 s`` / ``heartbeat blocked >10s`` stack on the gateway was the loop
+thread inside a synchronous filesystem call: ``Path.resolve`` (``ntpath.realpath``, which stats each
+component), ``os.path.exists``, ``os.stat`` or a ``.env`` read. While the loop sits there it answers
+nothing: managed workers time out on the owner-link handshake (5 s) or receipt (20 s) and die, and
+every timer on the loop wakes late. The profile checks below resolve paths, so a coroutine awaits
+them here instead of calling ``hermes_cli.profiles.profile_matches_home`` inline.
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Iterable
+
+
+async def profile_matches_home_off_loop(name, home) -> bool:
+    """``profile_matches_home(name, home)`` computed in a worker thread."""
+    from hermes_cli.profiles import profile_matches_home
+    return await asyncio.to_thread(profile_matches_home, name, Path(home))
+
+
+def _matching_ids(name, profile_ids) -> frozenset:
+    from hermes_cli.profiles import profile_matches_home
+    return frozenset(pid for pid in profile_ids if profile_matches_home(name, Path(pid)))
+
+
+async def matching_profile_ids(name, profile_ids: Iterable[str]) -> frozenset:
+    """The ids among *profile_ids* whose home *name* refers to, resolved in ONE worker thread."""
+    return await asyncio.to_thread(_matching_ids, name, tuple(dict.fromkeys(str(pid) for pid in profile_ids)))
