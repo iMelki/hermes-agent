@@ -72,11 +72,11 @@ async def dispatch_group_control(connection, method, params):
     home = Path(authority.profile_id)
     if _store(authority).scope != await asyncio.to_thread(profile_scope, home=home):
         raise AuthorityRefusal('profile_mismatch')
-    from hermes_cli.profiles import profile_matches_home
+    from gateway.loop_offload import profile_matches_home_off_loop
     profile = params.get('profile')
     if profile is not None and not isinstance(profile, str):
         raise AuthorityRefusal('invalid_params')
-    if profile and not profile_matches_home(profile, home):
+    if profile and not await profile_matches_home_off_loop(profile, home):
         raise AuthorityRefusal('profile_mismatch')
     supplied = {key: value for key, value in params.items() if key != 'profile'}
     siblings = _roster_siblings(connection, supplied) if method == 'profiles.list' else ()

@@ -1,0 +1,224 @@
+"""The gateway loop never waits on the filesystem, and timers keep wall time when it is late (#2929).
+
+Root cause of the 2026-12-05 worker deaths (31 owner-link handshake timeouts, 18 receipt timeouts) and
+the 218-816 s dispatcher tick gaps: the gateway event loop was starved. Every sampled stall stack was
+the loop thread in a synchronous filesystem call (``Path.resolve``/``realpath``, ``os.path.exists``,
+``os.stat``, a ``.env`` read). Pinned here:
+
+  * profile path checks and owner scopes reached from coroutines run in a worker thread;
+  * ``_sleep_between_ticks`` sleeps the interval in wall time, so late wakeups do not stretch it.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import kanban_watchers as kw
+from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+# --- dispatcher interval is wall time ------------------------------------------------------------------
+
+class _Clock:
+    def __init__(self, late):
+        self.now = 1000.0
+        self.late = late
+        self.slices = []
+
+    def monotonic(self):
+        return self.now
+
+    async def sleep(self, delay):
+        self.slices.append(delay)
+        self.now += delay + self.late  # a starved loop wakes this much late
+
+
+def _sleeper(running=True):
+    return SimpleNamespace(_running=running)
+
+
+def _run_sleep(monkeypatch, clock, interval, owner):
+    monkeypatch.setattr(kw.time, 'monotonic', clock.monotonic)
+    monkeypatch.setattr(kw.asyncio, 'sleep', clock.sleep)
+    start = clock.now
+    real_run = asyncio.run
+    real_run(GatewayKanbanWatchersMixin._sleep_between_ticks(owner, interval))
+    return clock.now - start
+
+
+def test_late_wakeups_do_not_stretch_the_interval(monkeypatch):
+    clock = _Clock(late=10.0)
+    waited = _run_sleep(monkeypatch, clock, 60, _sleeper())
+    assert 60 <= waited <= 71, waited  # was ~600 s: 60 slices counted as 1 s each, each 11 s long
+    assert len(clock.slices) <= 6
+
+
+def test_an_on_time_loop_still_waits_the_full_interval(monkeypatch):
+    clock = _Clock(late=0.0)
+    waited = _run_sleep(monkeypatch, clock, 60, _sleeper())
+    assert waited == pytest.approx(60)
+    assert max(clock.slices) <= 1.0  # stop() is still noticed within a second
+
+
+def test_a_slightly_late_loop_stays_close_to_the_interval(monkeypatch):
+    clock = _Clock(late=0.3)
+    waited = _run_sleep(monkeypatch, clock, 60, _sleeper())
+    assert 60 <= waited <= 61.5, waited
+
+
+def test_the_interval_is_floored_to_one_second(monkeypatch):
+    clock = _Clock(late=0.0)
+    assert _run_sleep(monkeypatch, clock, 0, _sleeper()) == pytest.approx(1.0)
+
+
+def test_stop_ends_the_wait_at_the_next_slice(monkeypatch):
+    owner = _sleeper()
+    clock = _Clock(late=0.0)
+
+    async def sleep(delay):
+        clock.slices.append(delay)
+        clock.now += delay
+        if len(clock.slices) == 3:
+            owner._running = False
+    clock.sleep = sleep
+    waited = _run_sleep(monkeypatch, clock, 60, owner)
+    assert waited == pytest.approx(3.0) and len(clock.slices) == 3
+
+
+def test_a_stopped_owner_does_not_sleep(monkeypatch):
+    clock = _Clock(late=0.0)
+    assert _run_sleep(monkeypatch, clock, 60, _sleeper(running=False)) == 0
+    assert clock.slices == []
+
+
+# --- profile path checks run off the loop --------------------------------------------------------------
+
+def _recording_matcher(monkeypatch, answer):
+    calls = []
+
+    def matches(name, home=None):
+        calls.append((name, str(home), threading.get_ident()))
+        return answer(name, str(home))
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, 'profile_matches_home', matches)
+    return calls
+
+
+def test_profile_matches_home_off_loop_resolves_in_a_worker_thread(monkeypatch):
+    from gateway.loop_offload import profile_matches_home_off_loop
+    calls = _recording_matcher(monkeypatch, lambda name, home: home == '/h/work')
+
+    async def main():
+        loop_thread = threading.get_ident()
+        yes = await profile_matches_home_off_loop('work', Path('/h/work'))
+        no = await profile_matches_home_off_loop('work', Path('/h/other'))
+        return loop_thread, yes, no
+    loop_thread, yes, no = asyncio.run(main())
+    assert (yes, no) == (True, False)
+    assert calls and all(ident != loop_thread for *_, ident in calls)
+
+
+def test_matching_profile_ids_resolves_every_candidate_in_one_worker_thread(monkeypatch):
+    from gateway.loop_offload import matching_profile_ids
+    calls = _recording_matcher(monkeypatch, lambda name, home: home.endswith('/work'))
+
+    async def main():
+        return threading.get_ident(), await matching_profile_ids('work', ['/h/default', '/p/work', '/h/default'])
+    loop_thread, found = asyncio.run(main())
+    assert found == frozenset({'/p/work'})
+    assert [home for _, home, _ in calls] == ['/h/default', '/p/work']  # deduplicated
+    assert len({ident for *_, ident in calls}) == 1 and calls[0][2] != loop_thread
+
+
+def _connection(profile_id, siblings=(), host_scoped=False):
+    from gateway.session_controls import AuthorityConnection
+    conn = object.__new__(AuthorityConnection)
+    runner = SimpleNamespace(session_authorities=list(siblings))
+    conn.authority = SimpleNamespace(profile_id=profile_id, runner=runner)
+    conn.actor = SimpleNamespace(profile_id=profile_id)
+    conn._operator = None
+    conn._identity = {'profile_scope': 'host' if host_scoped else 'profile'}
+    conn._siblings = {}
+    return conn
+
+
+def test_dispatch_resolves_the_profile_param_off_the_loop(monkeypatch):
+    """The sampled 09:44:30 stall: ws.py -> dispatch -> _sibling_for -> profile_matches_home -> realpath."""
+    calls = _recording_matcher(monkeypatch, lambda name, home: False)
+    conn = _connection('/h/default', siblings=[SimpleNamespace(profile_id='/p/work')])
+
+    async def main():
+        loop_thread = threading.get_ident()
+        resp = await conn.dispatch({'jsonrpc': '2.0', 'id': 7, 'method': 'session.list',
+                                    'params': {'profile': 'nobody'}})
+        return loop_thread, resp
+    loop_thread, resp = asyncio.run(main())
+    assert resp['error']['message'] == 'profile_mismatch'
+    assert {home for _, home, _ in calls} == {'/h/default', '/p/work'}
+    assert all(ident != loop_thread for *_, ident in calls)
+
+
+def test_sibling_for_routes_on_the_precomputed_match_without_touching_the_filesystem(monkeypatch):
+    calls = _recording_matcher(monkeypatch, lambda name, home: pytest.fail('resolved on the caller'))
+    conn = _connection('/h/default')
+    assert conn._sibling_for('default', frozenset({'/h/default'})) is None
+    from persistence.core.errors import AuthorityRefusal
+    with pytest.raises(AuthorityRefusal):
+        conn._sibling_for('work', frozenset())
+    assert calls == []
+
+
+def test_sibling_for_without_a_match_set_still_resolves_for_sync_callers(monkeypatch):
+    calls = _recording_matcher(monkeypatch, lambda name, home: home == '/h/default')
+    assert _connection('/h/default')._sibling_for('default') is None
+    assert calls
+
+
+# --- no coroutine in the gateway calls the blocking helpers inline -------------------------------------
+
+_BLOCKING = {'profile_matches_home', 'owner_scope'}
+_ALLOWED = {
+    # async_owner_scope itself: its non-multiplex branch binds no profile files (owner_scope docstring).
+    ('gateway/session_authorities.py', 'async_owner_scope'),
+    # Startup / restore paths that run once per profile, not per request or per tick; tracked as residuals.
+    ('gateway/run_runtime.py', 'serve_profile_runtime'),
+    ('gateway/run_runtime.py', '_recover_profile_bot_mailbox'),
+    ('gateway/run_runtime.py', 'recover_gateway_native_sessions'),
+    ('gateway/run_runtime.py', 'recover_profile_native_sessions'),
+}
+
+
+def _inline_blocking_calls():
+    found = []
+    for path in sorted((REPO / 'gateway').rglob('*.py')):
+        rel = path.relative_to(REPO).as_posix()
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        stack = []
+
+        class Visitor(ast.NodeVisitor):
+            def _scoped(self, node):
+                stack.append(node)
+                self.generic_visit(node)
+                stack.pop()
+            visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _scoped
+
+            def visit_Call(self, node):
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', None)
+                if name in _BLOCKING and stack and isinstance(stack[-1], ast.AsyncFunctionDef):
+                    if (rel, stack[-1].name) not in _ALLOWED:
+                        found.append(f'{rel}:{node.lineno} {stack[-1].name} -> {name}')
+                self.generic_visit(node)
+        Visitor().visit(tree)
+    return found
+
+
+def test_no_gateway_coroutine_resolves_profiles_or_reads_owner_scope_on_the_loop():
+    assert _inline_blocking_calls() == []

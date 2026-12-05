@@ -202,19 +202,29 @@ class AuthorityConnection:
         value = getattr(self.transport, 'client_identity', None)
         return value if value is not None and client_problem(value) is None else None
 
-    def _sibling_for(self, profile):
+    def _sibling_for(self, profile, matching=None):
         """Connection bound to the sibling authority a ``profile`` param names, or None for our own
         home. Only a host-scoped grant (the Desktop's shared-primary socket, the dashboard gate)
         reaches a sibling; a profile-bound ticket naming any other profile is a mismatch, exactly
-        like a profile nobody here serves. Never a fallback, never a rewritten profile_id."""
-        from hermes_cli.profiles import profile_matches_home
-        if profile_matches_home(profile, Path(self.authority.profile_id)):
+        like a profile nobody here serves. Never a fallback, never a rewritten profile_id.
+
+        ``matching``: the profile ids *profile* resolves to, computed off the loop by ``dispatch``
+        (``_sibling_candidates``); without it the paths are resolved here (sync callers only)."""
+        if matching is None:
+            from hermes_cli.profiles import profile_matches_home
+
+            def matches(profile_id):
+                return profile_matches_home(profile, Path(profile_id))
+        else:
+            def matches(profile_id):
+                return str(profile_id) in matching
+        if matches(self.authority.profile_id):
             return None
         if not self.host_scoped:
             raise AuthorityRefusal('profile_mismatch')
         registry = getattr(getattr(self.authority, 'runner', None), 'session_authorities', None)
         for sibling in (registry or ()):
-            if sibling is not self.authority and profile_matches_home(profile, Path(sibling.profile_id)):
+            if sibling is not self.authority and matches(sibling.profile_id):
                 connection = self._siblings.get(sibling.profile_id)
                 # A re-served profile is a new authority under the same id: never keep routing to
                 # the retired one (it refuses every admission for the rest of this socket's life).
@@ -229,6 +239,11 @@ class AuthorityConnection:
             # answers one whose wait ran out.
             raise AuthorityRefusal('runtime_draining', field='profile', detail='the profile is still starting')
         raise AuthorityRefusal('profile_mismatch')
+
+    def _sibling_candidates(self):
+        """Every profile id ``_sibling_for`` may compare a ``profile`` param against."""
+        registry = getattr(getattr(self.authority, 'runner', None), 'session_authorities', None)
+        return [self.authority.profile_id, *(sibling.profile_id for sibling in (registry or ()))]
 
     def awaits_profile_start(self, request, held=()):
         """Whether a shared socket holds *request* off its serial lane: ``(key, started)`` when a
@@ -344,7 +359,11 @@ class AuthorityConnection:
         profile = params.get('profile')
         if isinstance(profile, str) and profile:
             try:
-                routed = self._sibling_for(profile)
+                # Path resolution stats every component: never on the loop (#2929 stall stacks:
+                # ws.py -> dispatch -> _sibling_for -> profile_matches_home -> ntpath.realpath).
+                from gateway.loop_offload import matching_profile_ids
+                matching = await matching_profile_ids(profile, self._sibling_candidates())
+                routed = self._sibling_for(profile, matching)
             except AuthorityRefusal as exc:
                 _log_refusal(getattr(self.actor, 'profile_id', None), method, exc)
                 return {'jsonrpc': '2.0', 'id': rid, 'error': {
@@ -1033,8 +1052,8 @@ class AuthorityConnection:
         # Deletion may already have evicted a subscribed session; its membership died
         # with it, and one retired ID must not leave the others (or the transport) attached.
         # A sibling's teardown runs under the primary socket's scope: detach as this owner, as dispatch does.
-        from gateway.session_authorities import owner_scope
-        with owner_scope(self.authority):
+        from gateway.session_authorities import async_owner_scope
+        async with async_owner_scope(self.authority):  # .env/config read off the loop (#2929)
             for session_id, subscription in list(self.subscriptions.items()):
                 live = self.authority.sessions.get(session_id)
                 if live is not None and subscription in live.subscribers:
