@@ -1239,6 +1239,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            if dead.infrastructure:
+                _demote_repeat_link_death(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1286,6 +1288,36 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep
+
+
+def _demote_repeat_link_death(conn: sqlite3.Connection, task_id: str, pid: int, dead: _DeadWorker) -> None:
+    """After ``LINK_DEATH_LIMIT`` owner-link deaths in a row on one card, book the next as an ordinary crash.
+
+    A card whose own request makes the owner close the link (a frame over the 8 MB limit, an
+    owner-side handler bug) dies the same way every run. Booked as infrastructure each time it would
+    never take a strike, and every death pauses the whole board again (#2929 review). Board-wide owner
+    stalls stay strike-free: an unhealthy probe, or any other outcome on the card, starts the count over
+    (``kanban_owner_link_pause.link_deaths_before``)."""
+    from hermes_cli.kanban_owner_link_pause import LINK_DEATH_LIMIT, link_deaths_before
+    try:
+        prior = link_deaths_before(conn, task_id)
+    except Exception:  # health: allow BLE001 -- no history means the death stays infrastructure
+        _kb._log.exception("kanban dispatch: could not read %s's owner-link death history", task_id)
+        return
+    if prior < LINK_DEATH_LIMIT:
+        return
+    code = dead.infrastructure
+    dead.infrastructure = None
+    for key in ("failure_class", "failure_code"):
+        dead.event_payload.pop(key, None)
+    dead.event_payload["link_death_demoted"] = True
+    dead.event_payload["link_death_code"] = code
+    dead.error_text = (f"{dead.error_text} [owner-link death #{prior + 1} in a row on this card: "
+                       f"counted as an ordinary crash]")
+    _kb._log.error(
+        "kanban dispatch: card %s died on the gateway owner link %d times in a row with a healthy owner in "
+        "between (%s, pid %s); booking this death as an ordinary crash (a strike) and not pausing the board.",
+        task_id, prior + 1, code, pid)
 
 
 def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
