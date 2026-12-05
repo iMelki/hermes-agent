@@ -5,7 +5,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from gateway.session_contract import SessionActor
-from gateway.session_authorities import active_authority, all_authorities, owner_scope, serving_authorities
+from gateway.session_authorities import active_authority, all_authorities, async_owner_scope, serving_authorities
 from gateway.session_hosted_controls import HostedControls
 from gateway.owner_identity import same_owner
 from gateway.session_persistence import authority_persistence, owner_rule
@@ -310,7 +310,15 @@ async def ensure_hosted_service(runner):
 
 
 async def _ensure_hosted_service(runner, authority):
-    with owner_scope(authority):
+    # The room-worker watcher calls this every second for every served profile. Once the service
+    # exists and its transport is installed there is nothing to prepare, so the profile scope (its
+    # .env, config and terminal policy) is not even built; when there is work, that scope is read
+    # in a worker thread (async_owner_scope), never on the loop (#2929: 19 "loop blocked >10 s"
+    # traces sat in load_env_file under this watcher).
+    service = getattr(authority, 'hosted_room_service', None)
+    if service is not None and getattr(service, '_transport_installed', False):
+        return
+    async with async_owner_scope(authority):
         service = getattr(authority, 'hosted_room_service', None)
         if service is None:
             loop = asyncio.get_running_loop()

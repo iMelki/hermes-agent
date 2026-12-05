@@ -329,11 +329,13 @@ def _record_worker_result(context, code, last_output):
                  'last_output': last_output}, run_id=context['run_id'])
 
 
-def record_worker_loss(policy, reason, *, pid=None, bound=False):
+def record_worker_loss(policy, reason, *, pid=None, bound=False, infrastructure=None):
     """Append a run-scoped ``worker_lost`` event for this attempt to the card's board.
 
     Dropped when the card has moved past the run (it says nothing about the current attempt).
     Never raises: the caller's own loss handling must not depend on the board write.
+    ``infrastructure``: the worker's owner-link failure code; the event then carries
+    ``failure_class: infrastructure`` and ``failure_code`` so the dispatcher books it without a strike.
     """
     try:
         context = json.loads(policy.kanban_json or 'null')
@@ -347,10 +349,12 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
                                (context['task_id'],)).fetchone()
             if row is None or row[0] != 'running' or row[1] != run_id:
                 return
-            kb._append_event(conn, context['task_id'], 'worker_lost',
-                             {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
-                              'run_id': run_id, 'pid': pid, 'bound': bool(bound)},
-                             run_id=run_id)
+            payload = {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
+                       'run_id': run_id, 'pid': pid, 'bound': bool(bound)}
+            from agent.runtime_session_store import OWNER_LINK_CODES
+            if isinstance(infrastructure, str) and infrastructure in OWNER_LINK_CODES:
+                payload.update(failure_class='infrastructure', failure_code=infrastructure)
+            kb._append_event(conn, context['task_id'], 'worker_lost', payload, run_id=run_id)
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban worker_lost record failed')

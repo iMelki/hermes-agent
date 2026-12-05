@@ -151,6 +151,12 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    infrastructure_requeued: list[str] = field(default_factory=list)
+    """Task ids whose managed worker died on the gateway owner link (handshake /
+    receipt timeout, owner not ready, link closed): requeued WITHOUT a strike."""
+    owner_link_paused: Optional[str] = None
+    """``"owner_link:<code>"`` when the board's owner-link pause held every new
+    spawn this tick (``kanban_owner_link_pause``); ``None`` otherwise."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -165,6 +171,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    paused: Optional[str] = None
     for res in results:
         if res is None:
             continue
@@ -176,9 +183,13 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.owner_link_paused:
+            paused = res.owner_link_paused
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    if paused:
+        parts.append(f"paused={paused}")
     return ", ".join(parts)
 
 
@@ -923,11 +934,26 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
+# Owner loss reasons that name no cause: every managed worker that raised anything at all reports
+# ``managed_worker_failed``. Identical generic text across cards is not evidence of one root cause.
+_GENERIC_LOSS_REASONS = frozenset({"managed_worker_failed", "managed_worker_lost"})
+
+
+def _crash_error_class(dead: _DeadWorker) -> Optional[str]:
+    """The structured class a crash is grouped by for the systemic breaker, or None (#2929).
+
+    Only structured evidence counts: a specific owner ``worker_lost`` reason code
+    (``worker_lost:<reason>``) or a terminating signal (``signal:<n>``). Generic text (a bare
+    exit code, ``managed_worker_failed``) has no class and never trips the systemic breaker;
+    the card's own failure budget still applies to it."""
+    lost = dead.event_payload.get("worker_lost")
+    if isinstance(lost, dict):
+        reason = lost.get("reason")
+        if isinstance(reason, str) and reason and reason not in _GENERIC_LOSS_REASONS:
+            return f"worker_lost:{reason}"
+    if dead.kind == "signaled" and isinstance(dead.code, int):
+        return f"signal:{dead.code}"
+    return None
 
 
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
@@ -1051,6 +1077,10 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    infrastructure: Optional[str] = None
+    """The owner-link failure code the owner recorded on ``worker_lost``
+    (``failure_class: infrastructure``): requeued with no strike, and the board's
+    spawns pause until the owner is healthy (``kanban_owner_link_pause``)."""
 
     @property
     def run_outcome(self) -> str:
@@ -1158,6 +1188,7 @@ class _CrashSweep:
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
+    infrastructure: list[str] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
@@ -1235,6 +1266,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.infrastructure:
+                sweep.infrastructure.append(row["id"])
+                sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
@@ -1251,12 +1285,29 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     heal them) trip immediately.
     """
     auto_blocked: list[str] = []
-    fp_counts: dict[str, int] = {}
+    class_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
-        fp = _error_fingerprint(dead.error_text)
-        fp_counts[fp] = fp_counts.get(fp, 0) + 1
+        if dead.infrastructure:
+            continue
+        error_class = _crash_error_class(dead)
+        if error_class is not None:
+            class_counts[error_class] = class_counts.get(error_class, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
+        if dead.infrastructure:
+            # The gateway owner failed the link, not the card: no strike, no trip. The board-wide
+            # pause (detect_crashed_workers) holds the respawn until the owner is healthy again.
+            _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                release_claim=False,
+                end_run=False,
+                infrastructure=True,
+                event_payload_extra={"pid": pid, "claimer": claimer, "failure_class": "infrastructure",
+                                     "failure_code": dead.infrastructure},
+            )
+            continue
         if dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -1302,11 +1353,13 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            error_class = _crash_error_class(dead)
+            is_systemic = error_class is not None and class_counts.get(error_class, 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
                 extra["sticky"] = True
+                extra["error_class"] = error_class
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
@@ -1319,6 +1372,40 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
         if tripped:
             auto_blocked.append(tid)
     return auto_blocked
+
+
+def _pause_for_owner_link(conn: sqlite3.Connection, sweep: _CrashSweep) -> None:
+    """Pause the board's new spawns and raise the alert for owner-link worker deaths (#2929).
+
+    The alert: an ERROR log line naming the code, cards and pause length, plus a durable
+    ``dispatch_paused`` event on each affected card (read by board tails and the operator's
+    kanban death watcher); while paused, ``DispatchResult.owner_link_paused`` feeds the
+    dispatcher-stuck warning (``describe_suppression``) and the dispatch-tick hook."""
+    from hermes_cli import kanban_owner_link_pause as pause
+    codes = sorted({dead.infrastructure for tid, _p, _c, dead in sweep.crash_details
+                    if dead.infrastructure and tid in sweep.infrastructure})
+    code = codes[0] if len(codes) == 1 else "mixed"
+    try:
+        record = pause.enter_pause(conn, code=code, task_ids=list(sweep.infrastructure))
+    except Exception:  # health: allow BLE001 -- the cards are already requeued; log loudly
+        _kb._log.exception("kanban dispatch: could not record the owner-link pause")
+        record = {"code": code, "streak": 1, "min_seconds": pause.pause_seconds(1)}
+    _kb._log.error(
+        "kanban dispatch PAUSED: %d managed worker(s) lost the gateway owner link (%s): %s. "
+        "Requeued without a strike; no new workers spawn on this board for at least %.0fs and "
+        "until the gateway answers its handshake again (pause #%d in a row).",
+        len(sweep.infrastructure), ", ".join(codes) or code, ", ".join(sweep.infrastructure),
+        record.get("min_seconds", 0), int(record.get("streak") or 1),
+    )
+    try:
+        with _kb.write_txn(conn):
+            for tid in sweep.infrastructure:
+                _kb._append_event(conn, tid, "dispatch_paused", {
+                    "failure_class": "infrastructure", "failure_code": code,
+                    "min_seconds": record.get("min_seconds"), "streak": record.get("streak"),
+                })
+    except Exception:  # health: allow BLE001 -- the log line above already raised the alert
+        _kb._log.exception("kanban dispatch: could not append dispatch_paused events")
 
 
 def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
@@ -1334,6 +1421,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    if sweep.infrastructure:
+        _pause_for_owner_link(conn, sweep)
+    detect_crashed_workers._last_infrastructure = sweep.infrastructure  # type: ignore[attr-defined]
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
@@ -2199,6 +2289,7 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.infrastructure_requeued.extend(getattr(detect_crashed_workers, "_last_infrastructure", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
@@ -2348,6 +2439,12 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Owner-link pause (#2929): a managed worker died because the gateway owner stalled; any new
+    # worker would meet the same owner. Fail closed: hold every spawn until it is healthy again.
+    from hermes_cli.kanban_owner_link_pause import check_pause
+    result.owner_link_paused = check_pause(conn, dry_run=dry_run)
+    if result.owner_link_paused:
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
