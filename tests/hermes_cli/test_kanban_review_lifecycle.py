@@ -669,6 +669,246 @@ def test_respawn_guard_pr_window_default_is_86400(kanban_home: Path) -> None:
     assert kbd.resolve_respawn_guard_pr_window_seconds() == 86400
 
 
+def _raw_comment(conn, tid, author, body=_PR_COMMENT, *, age=0):
+    """Insert a comment with an arbitrary raw ``author`` value (str, bytes, ...)."""
+    now = int(__import__("time").time()) - age
+    with kb.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (tid, author, body, now),
+        )
+
+
+def _raw_assigned_event(conn, tid, payload, *, age=100):
+    now = int(__import__("time").time()) - age
+    with kb.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) "
+            "VALUES (?, 'assigned', ?, ?)",
+            (tid, payload, now),
+        )
+
+
+def _raw_run(conn, tid, profile):
+    now = int(__import__("time").time()) - 100
+    with kb.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+            "VALUES (?, ?, 'failed', 'crashed', ?, ?)",
+            (tid, profile, now, now),
+        )
+
+
+def _set_window(monkeypatch, value):
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(
+        cfgmod, "load_config_readonly",
+        lambda *a, **k: {"kanban": {"respawn_guard_pr_window_seconds": value}},
+    )
+
+
+def test_respawn_guard_worker_set_load_failure_holds(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the worker set cannot be loaded an operator citation still holds (fail closed)."""
+    def _boom(*_a, **_k):
+        raise RuntimeError("worker set unavailable")
+
+    monkeypatch.setattr(kbd, "_load_card_worker_authors", _boom)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="load failure", assignee="dev")
+        kb.add_comment(conn, tid, author="operator", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_worker_set_loaded_once_per_card(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    real = kbd._load_card_worker_authors
+
+    def _spy(conn, task_id):
+        calls.append(task_id)
+        return real(conn, task_id)
+
+    monkeypatch.setattr(kbd, "_load_card_worker_authors", _spy)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="once", assignee="dev")
+        for author in ("operator", "cto", "dev"):
+            kb.add_comment(conn, tid, author=author, body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert calls == [tid]
+
+
+def test_respawn_guard_config_read_failure_gives_default(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hermes_cli.config as cfgmod
+
+    def _boom(*_a, **_k):
+        raise OSError("config unreadable")
+
+    monkeypatch.setattr(cfgmod, "load_config_readonly", _boom)
+    assert kbd.resolve_respawn_guard_pr_window_seconds() == 86400
+    for bad in ({"kanban": None}, {"kanban": "text"}, {"kanban": ["x"]}, None):
+        monkeypatch.setattr(cfgmod, "load_config_readonly", lambda *a, _bad=bad, **k: _bad)
+        assert kbd.resolve_respawn_guard_pr_window_seconds() == 86400
+    monkeypatch.setattr(cfgmod, "load_config_readonly", _boom)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cfg failure", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"  # no raise, default window
+
+
+_MAX_WINDOW = 10 * 365 * 86400
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, False, -1, -86400, float("inf"), float("-inf"), float("nan"), 10**30,
+     _MAX_WINDOW + 1, 0.5, 0.0, 1.5, 3600.0, "0.0", "1.5", "-1", "+5", "abc", "",
+     "   ", "1e3", "٣", None, [], {}, "9" * 5000],
+    ids=repr,
+)
+def test_respawn_guard_pr_window_invalid_values_give_default(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, value,
+) -> None:
+    _set_window(monkeypatch, value)
+    assert kbd.resolve_respawn_guard_pr_window_seconds() == 86400
+    with kbc.connect() as conn:  # a bad value never aborts the tick and never releases the card
+        tid = kb.create_task(conn, title="bad window", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize("value", [0, "0", " 0 ", "00"], ids=repr)
+def test_respawn_guard_pr_window_zero_forms_disable(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, value,
+) -> None:
+    _set_window(monkeypatch, value)
+    assert kbd.resolve_respawn_guard_pr_window_seconds() == 0
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="window off", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(3600, 3600), ("3600", 3600), (" 7200 ", 7200), (_MAX_WINDOW, _MAX_WINDOW)],
+    ids=repr,
+)
+def test_respawn_guard_pr_window_valid_values_accepted(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch, value, expected,
+) -> None:
+    _set_window(monkeypatch, value)
+    assert kbd.resolve_respawn_guard_pr_window_seconds() == expected
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cap ok", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_author_case_and_whitespace_hold(kanban_home: Path) -> None:
+    """Chosen behavior: authors compare after strip() + casefold().
+
+    ``" DEV "`` is the worker ``dev`` (holds, never fail-open). A genuinely different
+    name (``dev2``, ``de v``) is not a worker and is released."""
+    with kbc.connect() as conn:
+        for author in ("DEV", " dev ", "Dev\t", "\u00a0dev"):
+            tid = kb.create_task(conn, title=f"alias {author!r}", assignee="dev")
+            _raw_comment(conn, tid, author)
+            assert kbd.check_respawn_guard(conn, tid) == "active_pr", repr(author)
+        for author in ("dev2", "de v", "operator"):
+            tid = kb.create_task(conn, title=f"other {author!r}", assignee="dev")
+            _raw_comment(conn, tid, author)
+            assert kbd.check_respawn_guard(conn, tid) is None, repr(author)
+
+
+def test_respawn_guard_historical_assignee_valid_payload_holds(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="past implementer", assignee="olddev")
+        assert kb.assign_task(conn, tid, "newdev") is True  # event: from=olddev, assignee=newdev
+        _raw_comment(conn, tid, "olddev")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        ctl = kb.create_task(conn, title="never assigned to olddev", assignee="newdev")
+        _raw_comment(conn, ctl, "olddev")
+        assert kbd.check_respawn_guard(conn, ctl) is None  # control: unknown author is ignored
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["{not json", "[1, 2]", '["olddev"]', "5", '"olddev"', "null", "true", "{\"from\": 5}"],
+    ids=repr,
+)
+def test_respawn_guard_malformed_assigned_payload_holds(kanban_home: Path, payload: str) -> None:
+    """CTO F1 probe: olddev's only record is a malformed/non-object ``assigned`` payload."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="hidden implementer", assignee="newdev")
+        _raw_assigned_event(conn, tid, payload)
+        _raw_comment(conn, tid, "olddev")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_empty_assigned_payload_does_not_hold_operator(kanban_home: Path) -> None:
+    """An empty/NULL payload names no one: it is not 'unreadable'."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="empty payload", assignee="dev")
+        _raw_assigned_event(conn, tid, None)
+        _raw_assigned_event(conn, tid, "")
+        _raw_comment(conn, tid, "operator")
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_run_profile_is_worker_identity(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="run profile", assignee="newdev")
+        _raw_run(conn, tid, "runner")
+        _raw_comment(conn, tid, "runner")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        ctl = kb.create_task(conn, title="no run", assignee="newdev")
+        _raw_comment(conn, ctl, "runner")
+        assert kbd.check_respawn_guard(conn, ctl) is None
+
+
+def test_respawn_guard_undecodable_run_profile_holds(kanban_home: Path) -> None:
+    """A run profile that cannot be decoded makes the worker set unreadable: hold."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="bad profile", assignee="dev")
+        _raw_run(conn, tid, b"\xff\xfe")
+        _raw_comment(conn, tid, "operator")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_later_handoff_or_cto_comment_does_not_lift(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="comment lift", assignee="dev")
+        _raw_comment(conn, tid, "dev", age=60)  # the worker's own PR comment
+        kb.add_comment(conn, tid, author="cto", body="Handing off to closer: please pick this up.")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        kb.add_comment(conn, tid, author="cto", body="See https://github.com/example/repo/pull/123")
+        kb.add_comment(conn, tid, author="operator", body="handoff note")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_operator_plus_worker_pr_comment_still_holds(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="mixed", assignee="dev")
+        kb.add_comment(conn, tid, author="operator", body=_PR_COMMENT)
+        kb.add_comment(conn, tid, author="dev", body="Opened https://github.com/example/repo/pull/9")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize(
+    "author", [b"\xff\xfe\xfd", b"d\xffv", "d\ufffdv", "\ufffd"], ids=repr,
+)
+def test_respawn_guard_undecodable_author_holds(kanban_home: Path, author) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="undecodable author", assignee="dev")
+        _raw_comment(conn, tid, author)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 def test_dispatch_json_exposes_suppression_reasons(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

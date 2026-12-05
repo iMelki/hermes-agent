@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -91,12 +92,22 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
 _WORKER_FALLBACK_AUTHOR = "worker"
 
 
+# Upper bound for ``kanban.respawn_guard_pr_window_seconds``: 10 years in seconds.
+# ``now - window`` must stay inside SQLite's 64-bit INTEGER range and a window this
+# long is already "forever" for a 24h duplicate-PR guard. A larger value is
+# treated as invalid and falls back to the default, never clamped.
+_RESPAWN_GUARD_PR_WINDOW_MAX = 10 * 365 * 86400
+
+
 def resolve_respawn_guard_pr_window_seconds() -> int:
     """``kanban.respawn_guard_pr_window_seconds``; default 86400. 0 disables the PR window.
 
-    Invalid, negative, or unreadable values fall back to the default so a bad
-    config cannot silently disable the guard. Booleans are rejected because
-    ``int(False)`` is 0.
+    Accepts only a non-bool ``int`` or an all-digit string (surrounding
+    whitespace stripped) in ``0.._RESPAWN_GUARD_PR_WINDOW_MAX``. Everything else
+    (bool, float incl. ``0.0``/``.inf``, fractional or signed strings, negative,
+    over the cap, list/dict, a non-mapping ``kanban`` section, a failing config
+    read) falls back to 86400, so a bad value can neither disable the guard by
+    accident nor raise out of ``check_respawn_guard`` and abort a board tick.
     """
     default = _RESPAWN_GUARD_PR_WINDOW
     try:
@@ -104,17 +115,22 @@ def resolve_respawn_guard_pr_window_seconds() -> int:
         raw = (load_config_readonly() or {}).get("kanban", {}).get(
             "respawn_guard_pr_window_seconds"
         )
+        if isinstance(raw, bool):
+            return default
+        if isinstance(raw, int):
+            ival = raw
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if not (text.isascii() and text.isdigit()) or len(text) > 12:
+                return default
+            ival = int(text)
+        else:
+            return default
+        if ival < 0 or ival > _RESPAWN_GUARD_PR_WINDOW_MAX:
+            return default
+        return ival
     except Exception:
         return default
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        ival = int(raw)
-    except (TypeError, ValueError):
-        return default
-    if ival < 0:
-        return default
-    return ival
 
 
 @dataclass
@@ -1685,14 +1701,16 @@ def check_respawn_guard(
     pr_window = resolve_respawn_guard_pr_window_seconds()
     pr_times = []
     if pr_window > 0:
-        pr_times = [
-            t for t, c in _rows_since(
+        cited = [
+            (t, c["author"]) for t, c in _rows_since(
                 conn, "task_comments", task_id, now - pr_window,
                 cols=", body, author", unreadable=now,  # duplicate-PR risk: fail closed
             )
             if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")
-            and _comment_is_worker_pr_citation(conn, task_id, c["author"])
         ]
+        if cited:
+            workers = _card_worker_authors(conn, task_id)  # once per card
+            pr_times = [t for t, author in cited if _is_worker_author(workers, author)]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
@@ -1704,75 +1722,93 @@ def check_respawn_guard(
     return None
 
 
-def _comment_author_key(raw: Any) -> str:
-    """Stripped comment author; empty when the value is missing or unreadable."""
-    return (_kb._lossy_text(raw) or "").strip()
+class _UnreadableWorkers(Exception):
+    """A record naming a worker is present but cannot be read: hold, never release."""
+
+
+def _author_key(raw: Any) -> Optional[str]:
+    """Normalised comparison key for an author/profile name, ``None`` when unknown.
+
+    Normalisation is ``strip()`` + ``casefold()``: ``" DEV "`` is the worker ``dev``
+    (a mismatch that only differs by case or whitespace must never release a card).
+    ``None`` means "cannot be told apart": not a ``str``, a ``bytes`` value, a
+    value that decodes with U+FFFD (undecodable bytes), or blank.
+    """
+    if not isinstance(raw, str) or "\ufffd" in raw:
+        return None
+    key = raw.strip().casefold()
+    return key or None
+
+
+def _worker_name(raw: Any) -> Optional[str]:
+    """Key for a recorded worker name. ``None``/blank is absent; unreadable raises."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    key = _author_key(raw)
+    if key is None:
+        raise _UnreadableWorkers(f"unreadable worker name {raw!r}")
+    return key
+
+
+def _load_card_worker_authors(conn: sqlite3.Connection, task_id: str) -> set[str]:
+    authors = {_WORKER_FALLBACK_AUTHOR}
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        authors.add(_worker_name(row["assignee"]) or _WORKER_FALLBACK_AUTHOR)
+    for run in conn.execute(
+        "SELECT DISTINCT profile FROM task_runs WHERE task_id = ? AND profile IS NOT NULL",
+        (task_id,),
+    ):
+        authors.add(_worker_name(run["profile"]) or _WORKER_FALLBACK_AUTHOR)
+    # Historical assignees survive unassign / later handoff (``from`` / ``assignee`` on
+    # ``assigned`` events). A non-empty payload that is not a JSON object (bad JSON,
+    # list, scalar) may hide a past implementer: the whole set is unreadable.
+    for ev in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'assigned'",
+        (task_id,),
+    ):
+        payload = _kb._lossy_text(ev["payload"])
+        if payload is None or (isinstance(payload, str) and not payload.strip()):
+            continue
+        try:
+            data = json.loads(payload)
+        except Exception as exc:
+            raise _UnreadableWorkers("malformed assigned payload") from exc
+        if not isinstance(data, dict):
+            raise _UnreadableWorkers("non-object assigned payload")
+        for key in ("from", "assignee"):
+            authors.add(_worker_name(data.get(key)) or _WORKER_FALLBACK_AUTHOR)
+    return authors
 
 
 def _card_worker_authors(conn: sqlite3.Connection, task_id: str) -> Optional[set[str]]:
-    """Case-folded authors that count as this card's own worker.
+    """Keys (``_author_key``) that count as this card's own worker.
 
     Comments have an ``author`` column (the worker's persisted profile, or the
     ``"worker"`` fallback) and no ``run_id``. Worker identity is the fallback
     name, the card's current assignee, every ``task_runs.profile``, and
     historical assignees recorded on ``assigned`` events (so an unassign does
-    not drop the implementer who opened the PR).
-    Returns ``None`` when that set cannot be loaded so the caller can fail
-    closed.
+    not drop the implementer who opened the PR). Returns ``None`` when the set
+    cannot be loaded or any record naming a worker is unreadable, so the caller
+    fails closed.
     """
     try:
-        authors = {_WORKER_FALLBACK_AUTHOR}
-        row = conn.execute(
-            "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
-        ).fetchone()
-        if row is not None:
-            assignee = _comment_author_key(row["assignee"])
-            if assignee:
-                authors.add(assignee)
-        for run in conn.execute(
-            "SELECT DISTINCT profile FROM task_runs "
-            "WHERE task_id = ? AND profile IS NOT NULL",
-            (task_id,),
-        ):
-            profile = _comment_author_key(run["profile"])
-            if profile:
-                authors.add(profile)
-        # Historical assignees survive unassign / later handoff: a no-op
-        # re-assign or an unassign must not drop the implementer who opened
-        # the PR (``from`` / ``assignee`` on ``assigned`` events).
-        for ev in conn.execute(
-            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'assigned'",
-            (task_id,),
-        ):
-            data = _kb._json_or(ev["payload"], {})
-            if not isinstance(data, dict):
-                continue
-            for key in ("from", "assignee"):
-                name = _comment_author_key(data.get(key))
-                if name:
-                    authors.add(name)
-        return {name.casefold() for name in authors}
+        return _load_card_worker_authors(conn, task_id)
     except Exception:
         return None
 
 
-def _comment_is_worker_pr_citation(
-    conn: sqlite3.Connection, task_id: str, author: Any,
-) -> bool:
-    """True when a PR-citing comment should hold ``active_pr``.
+def _is_worker_author(workers: Optional[set[str]], author: Any) -> bool:
+    """True when a PR-citing comment by ``author`` should hold ``active_pr``.
 
-    Only the card's own worker author counts. Operator and handoff comments
-    (any author that is not a known worker of this card) are ignored. A blank
-    or unreadable author, or a failure to load the worker set, is treated as a
-    worker comment so the guard still holds.
+    Only the card's own worker counts; operator and handoff authors that are not a
+    known worker are ignored. An unknown/undecodable author, or an unreadable
+    worker set, counts as a worker so the guard still holds.
     """
-    name = _comment_author_key(author)
-    if not name:
+    name = _author_key(author)
+    if name is None or workers is None:
         return True
-    workers = _card_worker_authors(conn, task_id)
-    if workers is None:
-        return True
-    return name.casefold() in workers
+    return name in workers
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
