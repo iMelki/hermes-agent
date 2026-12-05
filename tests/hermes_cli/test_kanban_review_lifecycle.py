@@ -605,6 +605,70 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
         assert kbd.check_respawn_guard(conn, done_id) == "recent_success"
 
 
+_PR_COMMENT = "Opened https://github.com/example/repo/pull/123 for review."
+
+
+def test_respawn_guard_operator_cited_pr_does_not_hold(kanban_home: Path) -> None:
+    """An operator or handoff comment that only cites a PR must not starve the card."""
+    with kbc.connect() as conn:
+        operator_id = kb.create_task(conn, title="operator cite", assignee="dev")
+        kb.add_comment(conn, operator_id, author="operator", body=_PR_COMMENT)
+        handoff_id = kb.create_task(conn, title="handoff cite", assignee="dev")
+        kb.add_comment(conn, handoff_id, author="cto", body=_PR_COMMENT)
+        dashboard_id = kb.create_task(conn, title="dashboard cite", assignee="dev")
+        kb.add_comment(conn, dashboard_id, author="dashboard", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, operator_id) is None
+        assert kbd.check_respawn_guard(conn, handoff_id) is None
+        assert kbd.check_respawn_guard(conn, dashboard_id) is None
+
+
+def test_respawn_guard_worker_opened_pr_holds(kanban_home: Path) -> None:
+    """A PR URL posted by the card's own worker (assignee or fallback) still holds."""
+    with kbc.connect() as conn:
+        dev_id = kb.create_task(conn, title="worker pr", assignee="dev")
+        kb.add_comment(conn, dev_id, author="dev", body=_PR_COMMENT)
+        fallback_id = kb.create_task(conn, title="fallback worker pr", assignee="dev")
+        kb.add_comment(conn, fallback_id, author="worker", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, dev_id) == "active_pr"
+        assert kbd.check_respawn_guard(conn, fallback_id) == "active_pr"
+
+
+def test_respawn_guard_unknown_author_holds(kanban_home: Path) -> None:
+    """A blank or unreadable author cannot be told apart from a worker: fail closed."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unknown author pr", assignee="dev")
+        now = int(__import__("time").time())
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (tid, "", _PR_COMMENT, now),
+            )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_pr_window_zero_releases(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``kanban.respawn_guard_pr_window_seconds`` 0 disables the PR window."""
+    import hermes_cli.config as cfgmod
+
+    monkeypatch.setattr(
+        cfgmod, "load_config_readonly",
+        lambda *a, **k: {"kanban": {"respawn_guard_pr_window_seconds": 0}},
+    )
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="zero window", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_pr_window_default_is_86400(kanban_home: Path) -> None:
+    """The default PR window is unchanged at 86400 seconds."""
+    assert kbd._RESPAWN_GUARD_PR_WINDOW == 86400
+    assert kbd.resolve_respawn_guard_pr_window_seconds() == 86400
+
+
 def test_dispatch_json_exposes_suppression_reasons(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

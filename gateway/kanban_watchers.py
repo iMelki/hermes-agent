@@ -281,7 +281,13 @@ class GatewayKanbanWatchersMixin:
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
 
-        logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
+        from hermes_cli.kanban_db_dispatch import resolve_respawn_guard_pr_window_seconds
+        pr_window = resolve_respawn_guard_pr_window_seconds()
+        logger.info(
+            "kanban dispatcher: embedded in gateway (interval=%.1fs, "
+            "kanban.respawn_guard_pr_window_seconds=%s)",
+            interval, pr_window,
+        )
         while self._running:
             try:
                 # Reap zombies before per-board work so a board DB failure

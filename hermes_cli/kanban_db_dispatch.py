@@ -78,13 +78,43 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
-# Within this window a GitHub PR URL in a comment blocks re-spawn.
+# Within this window a GitHub PR URL in a *worker* comment blocks re-spawn.
+# Overridable via ``kanban.respawn_guard_pr_window_seconds`` (0 disables).
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+# Fallback author written by ``kanban_comment`` when no profile is named.
+_WORKER_FALLBACK_AUTHOR = "worker"
+
+
+def resolve_respawn_guard_pr_window_seconds() -> int:
+    """``kanban.respawn_guard_pr_window_seconds``; default 86400. 0 disables the PR window.
+
+    Invalid, negative, or unreadable values fall back to the default so a bad
+    config cannot silently disable the guard. Booleans are rejected because
+    ``int(False)`` is 0.
+    """
+    default = _RESPAWN_GUARD_PR_WINDOW
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "respawn_guard_pr_window_seconds"
+        )
+    except Exception:
+        return default
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        ival = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if ival < 0:
+        return default
+    return ival
 
 
 @dataclass
@@ -139,7 +169,7 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent worker comment)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -1570,11 +1600,12 @@ def check_respawn_guard(
     (quota/auth pattern; the breaker still trips eventually), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
+    (PR URL in a recent *worker* comment — the card's own worker author; operator
+    and handoff comments that only cite a PR do not hold. Re-spawning risks a
+    duplicate PR — unless a handoff event followed the comment: the named
+    profile must work on that PR). The review lane skips the last two: they are
+    the *inputs* to a review handoff. Stale / dead claim locks are NOT a guard
+    reason — the reclaim passes own those.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1639,15 +1670,29 @@ def check_respawn_guard(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
         return "recent_success"
 
-    # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+    # 4. GitHub PR URL in a recent *worker* comment — prior worker already
+    #    opened a PR. Operator and handoff comments that only cite a PR are
+    #    ignored. A comment whose author cannot be told apart from a worker
+    #    (blank, unreadable, or the worker set itself cannot be loaded) is
+    #    treated as a worker comment: fail closed, never fail open.
+    #    Exception: a handoff AFTER the newest counting PR comment (operator
+    #    reassign, reviewer changes_requested, review reopen) names the profile
+    #    that must now work on THAT PR — a closer or the implementer finishing
+    #    it, not a duplicate implementation (#111910). A crash/reclaim is not a
+    #    handoff, so the worker that opened the PR is still not re-spawned
+    #    against it. ``kanban.respawn_guard_pr_window_seconds`` 0 disables this
+    #    window entirely.
+    pr_window = resolve_respawn_guard_pr_window_seconds()
+    pr_times = []
+    if pr_window > 0:
+        pr_times = [
+            t for t, c in _rows_since(
+                conn, "task_comments", task_id, now - pr_window,
+                cols=", body, author", unreadable=now,  # duplicate-PR risk: fail closed
+            )
+            if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")
+            and _comment_is_worker_pr_citation(conn, task_id, c["author"])
+        ]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
@@ -1657,6 +1702,77 @@ def check_respawn_guard(
         return "active_pr"
 
     return None
+
+
+def _comment_author_key(raw: Any) -> str:
+    """Stripped comment author; empty when the value is missing or unreadable."""
+    return (_kb._lossy_text(raw) or "").strip()
+
+
+def _card_worker_authors(conn: sqlite3.Connection, task_id: str) -> Optional[set[str]]:
+    """Case-folded authors that count as this card's own worker.
+
+    Comments have an ``author`` column (the worker's persisted profile, or the
+    ``"worker"`` fallback) and no ``run_id``. Worker identity is the fallback
+    name, the card's current assignee, every ``task_runs.profile``, and
+    historical assignees recorded on ``assigned`` events (so an unassign does
+    not drop the implementer who opened the PR).
+    Returns ``None`` when that set cannot be loaded so the caller can fail
+    closed.
+    """
+    try:
+        authors = {_WORKER_FALLBACK_AUTHOR}
+        row = conn.execute(
+            "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is not None:
+            assignee = _comment_author_key(row["assignee"])
+            if assignee:
+                authors.add(assignee)
+        for run in conn.execute(
+            "SELECT DISTINCT profile FROM task_runs "
+            "WHERE task_id = ? AND profile IS NOT NULL",
+            (task_id,),
+        ):
+            profile = _comment_author_key(run["profile"])
+            if profile:
+                authors.add(profile)
+        # Historical assignees survive unassign / later handoff: a no-op
+        # re-assign or an unassign must not drop the implementer who opened
+        # the PR (``from`` / ``assignee`` on ``assigned`` events).
+        for ev in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'assigned'",
+            (task_id,),
+        ):
+            data = _kb._json_or(ev["payload"], {})
+            if not isinstance(data, dict):
+                continue
+            for key in ("from", "assignee"):
+                name = _comment_author_key(data.get(key))
+                if name:
+                    authors.add(name)
+        return {name.casefold() for name in authors}
+    except Exception:
+        return None
+
+
+def _comment_is_worker_pr_citation(
+    conn: sqlite3.Connection, task_id: str, author: Any,
+) -> bool:
+    """True when a PR-citing comment should hold ``active_pr``.
+
+    Only the card's own worker author counts. Operator and handoff comments
+    (any author that is not a known worker of this card) are ignored. A blank
+    or unreadable author, or a failure to load the worker set, is treated as a
+    worker comment so the guard still holds.
+    """
+    name = _comment_author_key(author)
+    if not name:
+        return True
+    workers = _card_worker_authors(conn, task_id)
+    if workers is None:
+        return True
+    return name.casefold() in workers
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
@@ -2854,6 +2970,11 @@ def run_daemon(
 
     if stop_event is None:
         stop_event = threading.Event()
+
+    _kb._log.info(
+        "kanban: kanban.respawn_guard_pr_window_seconds=%s",
+        resolve_respawn_guard_pr_window_seconds(),
+    )
 
     def _handle(_signum, _frame):
         stop_event.set()

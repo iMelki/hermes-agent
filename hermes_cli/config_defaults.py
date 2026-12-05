@@ -1897,6 +1897,10 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Seconds a GitHub PR URL in a worker comment holds a ready card from
+        # re-spawn (active_pr). Default 86400 (24h). 0 disables the PR window.
+        # Operator and handoff comments that only cite a PR are ignored.
+        "respawn_guard_pr_window_seconds": 86400,
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
