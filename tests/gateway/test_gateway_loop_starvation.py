@@ -166,12 +166,21 @@ def test_dispatch_resolves_the_profile_param_off_the_loop(monkeypatch):
 
 
 def test_sibling_for_routes_on_the_precomputed_match_without_touching_the_filesystem(monkeypatch):
+    from gateway.session_controls import _PRECOMPUTED_MATCHES
     calls = _recording_matcher(monkeypatch, lambda name, home: pytest.fail('resolved on the caller'))
     conn = _connection('/h/default')
-    assert conn._sibling_for('default', frozenset({'/h/default'})) is None
     from persistence.core.errors import AuthorityRefusal
-    with pytest.raises(AuthorityRefusal):
-        conn._sibling_for('work', frozenset())
+    token = _PRECOMPUTED_MATCHES.set(('default', frozenset({'/h/default'})))
+    try:
+        assert conn._sibling_for('default') is None
+    finally:
+        _PRECOMPUTED_MATCHES.reset(token)
+    token = _PRECOMPUTED_MATCHES.set(('work', frozenset()))
+    try:
+        with pytest.raises(AuthorityRefusal):
+            conn._sibling_for('work')
+    finally:
+        _PRECOMPUTED_MATCHES.reset(token)
     assert calls == []
 
 

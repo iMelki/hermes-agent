@@ -90,11 +90,19 @@ class OwnerLinkError(WorkerPersistenceError):
 
 
 def owner_link_failure(exc):
-    """The :class:`OwnerLinkError` that ``exc`` is or was raised from (``__cause__``/``__context__``), else None."""
+    """The :class:`OwnerLinkError` that ``exc`` is or was raised from (``__cause__``/``__context__``), else None.
+
+    A transport error the RPC re-raises unchanged (``ConnectionClosed``/``OSError`` after a send: callers
+    catch that type) carries ``owner_link_code`` instead; it reads as ``OwnerLinkError(code)``."""
     seen = set()
     while exc is not None and id(exc) not in seen:
         if isinstance(exc, OwnerLinkError):
             return exc
+        code = getattr(exc, 'owner_link_code', None)
+        if code in OWNER_LINK_CODES:
+            link = OwnerLinkError(code)
+            link.__cause__ = exc
+            return link
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
     return None
@@ -286,13 +294,14 @@ class WorkerRPC:
                 try:
                     response = self._call_once(method, params, ConnectionClosed)
                     break
-                except OwnerLinkError as exc:
-                    if attempt >= retries:
+                except Exception as exc:  # health: allow BLE001 -- classified below, re-raised unchanged
+                    link = owner_link_failure(exc)
+                    if link is None or attempt >= retries:
                         raise
                     attempt += 1
                     delay = _retry_delay(attempt)
                     logger.warning('worker owner link: %s failed (%s); resend %d of %d in %.2fs',
-                                   method, exc.code, attempt, retries, delay)
+                                   method, link.code, attempt, retries, delay)
                     time.sleep(delay)
             if 'error' in response:
                 raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
@@ -321,7 +330,8 @@ class WorkerRPC:
         except (connection_closed, OSError) as exc:
             # Outcome unknown once sent: surface the error; only an idempotent method is resent.
             self._drop()
-            raise OwnerLinkError('link_closed') from exc
+            exc.owner_link_code = 'link_closed'  # the type callers catch is unchanged; the class rides on it
+            raise
         except BaseException:
             self._drop()
             raise

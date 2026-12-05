@@ -252,9 +252,10 @@ def test_an_owner_that_is_not_ready_is_a_structured_owner_link_failure(monkeypat
 def test_a_link_closed_under_a_call_is_a_structured_owner_link_failure(monkeypatch, tmp_path, no_sleep):
     from websockets.exceptions import ConnectionClosed
     FakeOwner(monkeypatch, replies=[ConnectionClosed(None, None)])
-    with pytest.raises(OwnerLinkError) as caught:
+    # The transport error callers already catch is re-raised unchanged; its class rides on it.
+    with pytest.raises(ConnectionClosed) as caught:
         WorkerRPC(tmp_path, timeouts=(5.0, 20.0))('worker.persist', pid=-1)
-    assert caught.value.code == 'link_closed'
+    assert owner_link_failure(caught.value).code == 'link_closed'
 
 
 def test_owner_link_codes_are_closed():
