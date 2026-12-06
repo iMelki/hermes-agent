@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
+from hermes_cli.kanban_gap_quarantine import SCHEMA_SQL as _GAP_QUARANTINE_SCHEMA_SQL
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -981,6 +982,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
 """
+SCHEMA_SQL += _GAP_QUARANTINE_SCHEMA_SQL
 
 
 # --- ID generation ---
@@ -1858,34 +1860,10 @@ def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
 ) -> Optional[int]:
-    """Close the active run (``status`` defaults to ``outcome``) and clear
-    ``current_run_id``; None when no run was active (never-claimed task).
-
-    ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
-    row: they are the only evidence left of the OS process once the task row
-    is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
-    to end a worker that survived its own terminal transition."""
-    now = int(time.time())
-    run_id = _current_run_id(conn, task_id)
-    if run_id is None:
-        return None
-    conn.execute(
-        """
-        UPDATE task_runs
-           SET status        = ?,
-               outcome       = ?,
-               summary       = ?,
-               error         = ?,
-               metadata      = ?,
-               ended_at      = ?,
-               claim_expires = NULL
-         WHERE id = ?
-           AND ended_at IS NULL
-        """,
-        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
-    )
-    conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
-    return run_id
+    """Close the active run, retaining process identity and gap evidence."""
+    from hermes_cli.kanban_gap_metadata import end_run
+    return end_run(conn, task_id, outcome=outcome, summary=summary, error=error,
+                   metadata=metadata, status=status)
 
 
 def _first_line(text: Optional[str], limit: int) -> str:
@@ -1953,6 +1931,8 @@ def _synthesize_ended_run(
     trow = conn.execute(
         "SELECT assignee, current_step_key FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
+    from hermes_cli.kanban_gap_metadata import reject_initial_namespace
+    reject_initial_namespace(metadata)
     if profile is _UNSET:
         profile = trow["assignee"] if trow else None
     step_key = trow["current_step_key"] if trow else None
@@ -3105,9 +3085,11 @@ def edit_task(
                 run_id = int(run["id"])
                 conn.execute("UPDATE task_runs SET summary = ? WHERE id = ?", (handoff_summary, run_id))
                 if metadata is not None:
+                    from hermes_cli.kanban_gap_metadata import merge_run_metadata, storage_json
+                    metadata = merge_run_metadata(conn, run_id, metadata)
                     conn.execute(
                         "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                        (json.dumps(metadata, ensure_ascii=False), run_id),
+                        (storage_json(metadata), run_id),
                     )
             _append_event(
                 conn, task_id, "edited",
@@ -3835,6 +3817,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
 
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
+    from hermes_cli.kanban_gap_metadata import assert_task_deletable
+    assert_task_deletable(conn, task_id)
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))

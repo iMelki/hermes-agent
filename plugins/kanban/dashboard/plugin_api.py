@@ -150,7 +150,10 @@ def _map_errors(status: int, *types: type[BaseException]) -> Iterator[None]:
     try:
         yield
     except types as e:
-        raise HTTPException(status_code=status, detail=str(e))
+        raise HTTPException(status_code=getattr(e, "status_code", status),
+                            detail=getattr(e, "detail", str(e))) from e
+    except sqlite3.Error as e:
+        raise HTTPException(status_code=503, detail={"code": "kanban_storage_unavailable"}) from e
 
 
 _value_error_400 = partial(_map_errors, 400, ValueError)  # domain-layer validation refusals
@@ -689,7 +692,7 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn):
+    with _value_error_400(), _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
@@ -716,7 +719,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn):
+    with _value_error_400(), _board_conn(board) as (board, conn):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
         return {"deleted": True, "task_id": task_id}
