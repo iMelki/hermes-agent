@@ -472,6 +472,36 @@ canonical_method("kanban.run", params=KanbanRunParams, result=KanbanRunResult,
                  doc="Native-owner only: admit the dispatcher's current claim on a kanban task.")
 
 
+class KanbanGapRequestParams(Params):
+    origin_session_id: str
+    request_id: str
+    capability: str
+    summary: str
+    ttl_seconds: int
+
+
+class KanbanGapReadParams(Params):
+    origin_session_id: str
+    request_id: str
+
+
+class KanbanGapAckParams(KanbanGapReadParams):
+    expected_version: int
+    request_digest: str
+
+
+class KanbanGapReportResult(Result):
+    report: JsonValue
+
+
+canonical_method("kanban.gap.request", params=KanbanGapRequestParams, result=KanbanGapReportResult,
+                 doc="Native host only: report a capability request on an admitted ended blocked run; never execute.")
+canonical_method("kanban.gap.ack", params=KanbanGapAckParams, result=KanbanGapReportResult,
+                 doc="Native host owner responsibility acknowledgement; NOT consent or permission.")
+canonical_method("kanban.gap.read", params=KanbanGapReadParams, result=KanbanGapReportResult,
+                 doc="Read the exact saved non-authorizing report while its original lineage exists and is unexpired.")
+
+
 class A2aForwardParams(Params):
     agent: str
     tenant: str
