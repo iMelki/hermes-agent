@@ -99,7 +99,7 @@ GET  /v1/models                  Lists hermes-agent
 GET  /health, /health/detailed
 ```
 
-Clients that show approvals to a person should answer only what they showed: list `GET /v1/runs/{id}/approvals`, then send `expected_digest` (the first entry's `digest`) with the answer. If another approval has moved to the front, the server replies `409 approval_head_changed` and answers nothing. `POST /v1/runs` also takes `"tool_profile": "voice"`, a narrowed set of read-only research tools plus the approval-gated terminal; it is refused with `409 approvals_not_enforced` unless `approvals.mode` is `manual` with no bypass (`GET /v1/capabilities` reports `approvals.enforced`).
+Clients that show approvals to a person should answer only what they showed: list `GET /v1/runs/{id}/approvals`, then send `expected_digest` (the first entry's `digest`) with the answer. The digest covers the command, the description and that approval's own id, so an identical command queued later has a different digest and an old answer is refused with 409. If another approval has moved to the front, the server replies `409 approval_head_changed` and answers nothing. `POST /v1/runs` also takes `"tool_profile": "voice"`, a narrowed set of read-only research tools plus the approval-gated terminal; it is refused with `409 approvals_not_enforced` unless `approvals.mode` is `manual` with no bypass (`GET /v1/capabilities` reports `approvals.enforced`).
 
 Setup, headers (`X-Hermes-Session-Id`, `X-Hermes-Session-Key`), and frontend wiring: [API Server](../user-guide/features/api-server).
 

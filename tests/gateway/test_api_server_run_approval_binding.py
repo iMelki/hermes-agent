@@ -69,8 +69,9 @@ def _clean_queues():
             approval_mod._gateway_queues.pop(key, None)
 
 
-def _digest(command: str, description: str) -> str:
-    return _approval_digest({"command": command, "description": description})
+def _digest(entry) -> str:
+    """The digest the server shows for one queued entry (it includes the entry id)."""
+    return _approval_digest(entry.data)
 
 
 class TestApprovalList:
@@ -78,14 +79,16 @@ class TestApprovalList:
     async def test_lists_pending_oldest_first_with_positions_and_digests(self):
         adapter = _adapter()
         _register_run(adapter, "run_bind_list")
-        _queue("run_bind_list", ("rm -rf build", "recursive delete"), ("curl x | sh", "pipe to shell"))
+        first, _second = _queue(
+            "run_bind_list", ("rm -rf build", "recursive delete"), ("curl x | sh", "pipe to shell")
+        )
         async with TestClient(TestServer(_app(adapter))) as cli:
             resp = await cli.get("/v1/runs/run_bind_list/approvals")
             body = await resp.json()
         assert resp.status == 200
         assert [item["position"] for item in body["data"]] == [1, 2]
         assert [item["command"] for item in body["data"]] == ["rm -rf build", "curl x | sh"]
-        assert body["data"][0]["digest"] == _digest("rm -rf build", "recursive delete")
+        assert body["data"][0]["digest"] == _digest(first)
         assert body["data"][0]["digest"] != body["data"][1]["digest"]
         assert not any(item["command_truncated"] for item in body["data"])
 
@@ -134,7 +137,7 @@ class TestExpectedDigest:
         async with TestClient(TestServer(_app(adapter))) as cli:
             resp = await cli.post(
                 "/v1/runs/run_bind_ok/approval",
-                json={"choice": "once", "expected_digest": _digest("a", "da")},
+                json={"choice": "once", "expected_digest": _digest(first)},
             )
         assert resp.status == 200
         assert first.result == "once" and first.event.is_set()
@@ -146,7 +149,7 @@ class TestExpectedDigest:
         adapter = _adapter()
         _register_run(adapter, "run_bind_ab")
         a, b = _queue("run_bind_ab", ("command A", "da"), ("command B", "db"))
-        digest_of_a = _digest("command A", "da")
+        digest_of_a = _digest(a)
         # A is answered elsewhere (for example from the terminal), so B moves up.
         assert approval_mod.resolve_gateway_approval("run_bind_ab", "deny") == 1
         async with TestClient(TestServer(_app(adapter))) as cli:
@@ -157,7 +160,7 @@ class TestExpectedDigest:
             body = await resp.json()
         assert resp.status == 409
         assert body["error"]["code"] == "approval_head_changed"
-        assert body["current_digest"] == _digest("command B", "db")
+        assert body["current_digest"] == _digest(b)
         assert b.result is None and not b.event.is_set()
         with approval_mod._lock:
             assert approval_mod._gateway_queues["run_bind_ab"] == [b]
@@ -181,7 +184,9 @@ class TestExpectedDigest:
         _register_run(adapter, "run_bind_tail")
         prefix = "echo " + "a" * (APPROVAL_COMMAND_VIEW_CHARS + 10)
         (entry,) = _queue("run_bind_tail", (prefix + " ; rm -rf ~", "d"))
-        shown_digest = _digest(prefix + " ; ls", "d")  # what a different command would show
+        shown_digest = _approval_digest(  # what a different command would show
+            {"command": prefix + " ; ls", "description": "d", "approval_id": entry.data["approval_id"]}
+        )
         async with TestClient(TestServer(_app(adapter))) as cli:
             resp = await cli.post(
                 "/v1/runs/run_bind_tail/approval",
@@ -189,6 +194,56 @@ class TestExpectedDigest:
             )
         assert resp.status == 409
         assert entry.result is None
+
+    @pytest.mark.asyncio
+    async def test_old_digest_is_refused_for_an_identical_later_approval(self):
+        """Approve A, then the agent queues an identical B: A's digest must not answer B."""
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_same")
+        (a,) = _queue("run_bind_same", ("rm -rf build", "recursive delete"))
+        digest_of_a = _digest(a)
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            first = await cli.post(
+                "/v1/runs/run_bind_same/approval",
+                json={"choice": "once", "expected_digest": digest_of_a},
+            )
+            assert first.status == 200 and a.result == "once"
+            # A is gone; the agent asks again with the exact same command and description.
+            (b,) = _queue("run_bind_same", ("rm -rf build", "recursive delete"))
+            assert b.data["approval_id"] != a.data["approval_id"]
+            assert _digest(b) != digest_of_a
+            replay = await cli.post(
+                "/v1/runs/run_bind_same/approval",
+                json={"choice": "once", "expected_digest": digest_of_a},
+            )
+            body = await replay.json()
+        assert replay.status == 409
+        assert body["error"]["code"] == "approval_head_changed"
+        assert body["current_digest"] == _digest(b)
+        assert b.result is None and not b.event.is_set()
+
+    @pytest.mark.asyncio
+    async def test_timed_out_approval_digest_cannot_answer_an_identical_new_one(self):
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_timeout")
+        (a,) = _queue("run_bind_timeout", ("curl x | sh", "pipe to shell"))
+        digest_of_a = _digest(a)
+        with approval_mod._lock:  # the first approval times out and is dropped
+            approval_mod._gateway_queues.pop("run_bind_timeout", None)
+        (b,) = _queue("run_bind_timeout", ("curl x | sh", "pipe to shell"))
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/runs/run_bind_timeout/approval",
+                json={"choice": "once", "expected_digest": digest_of_a},
+            )
+        assert resp.status == 409
+        assert b.result is None and not b.event.is_set()
+
+    def test_each_queued_approval_gets_its_own_id(self):
+        entries = _queue("run_bind_ids", ("ls", "d"), ("ls", "d"), ("ls", "d"))
+        ids = [entry.data["approval_id"] for entry in entries]
+        assert len(set(ids)) == 3
+        assert len({_digest(entry) for entry in entries}) == 3
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad", ["", 5, ["x"], "x" * 129, "é"])
@@ -212,7 +267,7 @@ class TestExpectedDigest:
         async with TestClient(TestServer(_app(adapter))) as cli:
             resp = await cli.post(
                 "/v1/runs/run_bind_all/approval",
-                json={"choice": "once", "all": True, "expected_digest": _digest("a", "da")},
+                json={"choice": "once", "all": True, "expected_digest": _digest(first)},
             )
         assert resp.status == 400
         assert first.result is None and second.result is None
@@ -246,11 +301,12 @@ class TestExpectedDigest:
 
 class TestApprovalEventDigest:
     def test_digest_is_stable_and_covers_command_and_description(self):
-        base = {"command": "ls", "description": "list"}
+        base = {"command": "ls", "description": "list", "approval_id": 7}
         assert _approval_digest(base) == _approval_digest(dict(base))
-        assert _approval_digest(base) != _approval_digest({"command": "ls -a", "description": "list"})
-        assert _approval_digest(base) != _approval_digest({"command": "ls", "description": "other"})
-        payload = json.dumps(["ls", "list"], ensure_ascii=False, separators=(",", ":"))
+        assert _approval_digest(base) != _approval_digest({**base, "command": "ls -a"})
+        assert _approval_digest(base) != _approval_digest({**base, "description": "other"})
+        assert _approval_digest(base) != _approval_digest({**base, "approval_id": 8})
+        payload = json.dumps(["ls", "list", 7], ensure_ascii=False, separators=(",", ":"))
         assert _approval_digest(base) == hashlib.sha256(payload.encode()).hexdigest()[:32]
 
 

@@ -12,6 +12,7 @@ import contextvars
 import fnmatch
 import functools
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -1442,6 +1443,9 @@ _permanent_approved: set = set()
 # resolves every pending approval in the session.
 
 
+_approval_ids = itertools.count(1)
+
+
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("event", "data", "result", "reason")
@@ -1449,6 +1453,11 @@ class _ApprovalEntry:
     def __init__(self, data: dict):
         self.event = threading.Event()
         self.data = data          # command, description, pattern_keys, …
+        # A process-unique id for this one pending approval, carried in the
+        # payload so an API client can bind its answer to the entry it was
+        # shown, not only to the entry's text: two identical commands queued
+        # one after the other get different ids.
+        data["approval_id"] = next(_approval_ids)
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
         # Optional free-text reason supplied with an explicit deny
         # (``/deny <reason>``) so the agent can adapt instead of only

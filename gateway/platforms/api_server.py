@@ -669,13 +669,17 @@ def _approval_fields(data: Dict[str, Any]) -> "tuple[str, str]":
 
 
 def _approval_digest(data: Dict[str, Any]) -> str:
-    """Stable fingerprint of what a person is shown for one approval.
+    """Stable fingerprint of one specific pending approval.
 
     Covers the full redacted command and the description, never the shortened
     view, so two commands that only differ in a hidden tail never share one.
+    It also covers the approval's own id, so an identical command queued later
+    (after the first was answered or timed out) has a different digest and an
+    old answer cannot land on it.
     """
     command, description = _approval_fields(data)
-    payload = json.dumps([command, description], ensure_ascii=False, separators=(",", ":"))
+    approval_id = (data or {}).get("approval_id")
+    payload = json.dumps([command, description, approval_id], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
