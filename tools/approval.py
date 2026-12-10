@@ -12,6 +12,8 @@ import contextvars
 import fnmatch
 import functools
 import hashlib
+import itertools
+import json
 import logging
 import os
 import re
@@ -1442,6 +1444,34 @@ _permanent_approved: set = set()
 # resolves every pending approval in the session.
 
 
+_approval_ids = itertools.count(1)
+
+
+def redact_approval_command(data: dict) -> str:
+    """The pending command with credentials redacted (the form a client may see)."""
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(str((data or {}).get("command") or ""), force=True)
+
+
+def compute_approval_digest(data: dict, redacted_command: Optional[str] = None) -> str:
+    """Fingerprint of one specific pending approval, as a client would show it.
+
+    Covers the full redacted command, the description and the approval's own
+    ``approval_id`` (so an identical command queued later has a different
+    digest). Redaction and hashing are done once, when the entry is created;
+    answering or listing an approval only reads the stored results.
+    """
+    command = redacted_command if redacted_command is not None else redact_approval_command(data)
+    description = str((data or {}).get("description") or "")
+    payload = json.dumps(
+        [command, description, (data or {}).get("approval_id")],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("event", "data", "result", "reason")
@@ -1449,6 +1479,19 @@ class _ApprovalEntry:
     def __init__(self, data: dict):
         self.event = threading.Event()
         self.data = data          # command, description, pattern_keys, …
+        # A process-unique id for this one pending approval, carried in the
+        # payload so an API client can bind its answer to the entry it was
+        # shown, not only to the entry's text: two identical commands queued
+        # one after the other get different ids.
+        data["approval_id"] = next(_approval_ids)
+        # Redacted and hashed once, here (on the agent thread, outside the queue
+        # lock), and stored. Listing approvals returns the stored redacted
+        # command and answering one compares the stored digest, so neither does
+        # any redaction or hashing of the command, on the event loop or under
+        # the lock.
+        redacted = redact_approval_command(data)
+        data["approval_command"] = redacted
+        data["approval_digest"] = compute_approval_digest(data, redacted_command=redacted)
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
         # Optional free-text reason supplied with an explicit deny
         # (``/deny <reason>``) so the agent can adapt instead of only
@@ -1485,9 +1528,25 @@ def unregister_gateway_notify(session_key: str) -> None:
         entry.event.set()
 
 
+# Returned by ``resolve_gateway_approval`` when ``head_matches`` rejects the
+# oldest pending approval. Nothing is resolved or changed in that case.
+APPROVAL_HEAD_MISMATCH = -1
+
+
+def snapshot_gateway_approvals(session_key: str) -> list[dict]:
+    """Return copies of the pending approval payloads, oldest first.
+
+    The order is the order ``resolve_gateway_approval`` resolves them in, so a
+    client can show exactly the approval its next answer will apply to.
+    """
+    with _lock:
+        return [dict(entry.data) for entry in _gateway_queues.get(session_key, [])]
+
+
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
-                             reason: Optional[str] = None) -> int:
+                             reason: Optional[str] = None,
+                             head_matches=None) -> int:
     """Called by the gateway's /approve or /deny handler to unblock
     waiting agent thread(s).
 
@@ -1499,12 +1558,21 @@ def resolve_gateway_approval(session_key: str, choice: str,
     deny (``/deny <reason>``).  It is relayed back to the agent in the
     BLOCKED message so it can adapt instead of only hearing "denied".
 
+    *head_matches* is an optional ``callable(data: dict) -> bool`` evaluated on
+    the oldest pending approval under the same lock that resolves it. When it
+    returns False nothing is resolved and ``APPROVAL_HEAD_MISMATCH`` is
+    returned, so a client that showed one approval can never resolve a
+    different one that moved to the front in the meantime. It must be quick and
+    must not call back into this module.
+
     Returns the number of approvals resolved (0 means nothing was pending).
     """
     with _lock:
         queue = _gateway_queues.get(session_key)
         if not queue:
             return 0
+        if head_matches is not None and not head_matches(queue[0].data):
+            return APPROVAL_HEAD_MISMATCH
         if resolve_all:
             targets = list(queue)
             queue.clear()
@@ -1874,6 +1942,15 @@ def is_approval_bypass_active() -> bool:
         or is_current_session_yolo_enabled()
         or _get_approval_mode() == "off"
     )
+
+
+def approvals_enforced() -> bool:
+    """True only when dangerous commands wait for a person (``approvals.mode:
+    manual``) and no bypass (``--yolo``, ``HERMES_YOLO_MODE``, session ``/yolo``,
+    ``mode: off``) is active. ``smart`` lets an auxiliary model answer, so it
+    does not count.
+    """
+    return _get_approval_mode() == "manual" and not is_approval_bypass_active()
 
 
 def _get_approval_timeout() -> int:
