@@ -386,6 +386,58 @@ class TestDigestComputedOnce:
         assert elapsed < 1.0
 
 
+class TestListingDoesNoRedaction:
+    """GET /approvals returns the redacted command stored at enqueue; it redacts nothing itself."""
+
+    def test_redacted_command_is_stored_when_the_entry_is_created(self):
+        (entry,) = _queue("run_bind_stored_cmd", ("curl -H 'Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123456789' x", "d"))
+        stored = entry.data["approval_command"]
+        assert "sk-abcdefghijklmnopqrstuvwxyz0123456789" not in stored
+        assert stored != entry.data["command"]
+        # The digest covers the stored (redacted) text.
+        assert entry.data["approval_digest"] == approval_mod.compute_approval_digest(
+            entry.data, redacted_command=stored
+        )
+
+    @pytest.mark.asyncio
+    async def test_listing_calls_no_redactor(self):
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_list_spy")
+        (entry,) = _queue("run_bind_list_spy", ("rm -rf listed-command-text", "recursive delete"))
+        forbidden = _redactor_that_refuses_the_pending_command("rm -rf listed-command-text")
+
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            with patch("agent.redact.redact_sensitive_text", forbidden), \
+                    patch("gateway.platforms.api_server.redact_sensitive_text", forbidden):
+                resp = await cli.get("/v1/runs/run_bind_list_spy/approvals")
+                body = await resp.json()
+        assert resp.status == 200
+        assert body["data"][0]["command"] == "rm -rf listed-command-text"
+        assert body["data"][0]["digest"] == _digest(entry)
+
+    @pytest.mark.asyncio
+    async def test_a_long_token_followed_by_a_credential_keyword_is_listed_promptly(self):
+        """The shape that makes a credential regex slow must cost the list call nothing."""
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_list_slow")
+        slow = "echo " + "a" * 20_000 + " password="
+        # The real redactor takes many seconds on this text. That cost belongs
+        # to the agent thread when the entry is created, so the queue is built
+        # with a cheap stand-in; the listing below runs with the real redactor
+        # and must still answer at once because it only reads the stored copy.
+        with patch("agent.redact.redact_sensitive_text", lambda value, *a, **k: str(value)):
+            (entry,) = _queue("run_bind_list_slow", (slow, "long token"))
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            started = time.perf_counter()
+            resp = await cli.get("/v1/runs/run_bind_list_slow/approvals")
+            body = await resp.json()
+            elapsed = time.perf_counter() - started
+        assert resp.status == 200
+        assert elapsed < 0.5
+        assert body["data"][0]["command_truncated"] is True
+        assert body["data"][0]["digest"] == _digest(entry)
+
+
 class TestApprovalEventDigest:
     def test_digest_is_stable_and_covers_command_and_description(self):
         base = {"command": "ls", "description": "list", "approval_id": 7}
@@ -513,6 +565,81 @@ class TestVoiceProfile:
             assert called not in valid
             # The loop treats a name that is neither valid nor repairable as an invalid call.
             assert repair(called) is None, called
+
+    @pytest.mark.asyncio
+    async def test_the_real_create_agent_applies_the_voice_toolset(self):
+        """POST /v1/runs with the voice profile reaches AIAgent with only the voice toolset.
+
+        Nothing about the agent factory is mocked except the agent class and the
+        config readers, so a change that stops ``_create_agent`` applying the
+        narrowed toolset (or stops the handler passing it) fails here.
+        """
+        from model_tools import get_tool_definitions
+
+        adapter = _adapter()
+        ready = threading.Event()
+        built = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+                self.session_prompt_tokens = self.session_completion_tokens = self.session_total_tokens = 0
+
+            def run_conversation(self, **_):
+                ready.set()
+                return {"final_response": "ok"}
+
+        with patch("tools.approval._get_approval_mode", return_value="manual"), \
+                patch("tools.approval.is_approval_bypass_active", return_value=False), \
+                patch("gateway.run._load_gateway_config", return_value={}), \
+                patch("hermes_cli.tools_config._get_platform_tools", return_value={"hermes-api-server"}), \
+                patch("gateway.run._resolve_runtime_agent_kwargs", return_value={}), \
+                patch("gateway.run._resolve_gateway_model", return_value="m"), \
+                patch("gateway.run._current_max_iterations", return_value=3), \
+                patch("gateway.run.GatewayRunner._load_reasoning_config", return_value=None), \
+                patch("gateway.run.GatewayRunner._load_fallback_model", return_value=None), \
+                patch.object(adapter, "_ensure_session_db", return_value=None), \
+                patch("run_agent.AIAgent", FakeAgent):
+            async with TestClient(TestServer(_app(adapter))) as cli:
+                resp = await cli.post("/v1/runs", json={"input": "hi", "tool_profile": "voice"})
+                assert resp.status == 202
+                assert await _wait(ready)
+
+        toolsets = built["enabled_toolsets"]
+        assert len(toolsets) == 1 and toolsets[0].startswith("hermes-voice-")
+        given = {t["function"]["name"] for t in get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)}
+        assert given and given <= set(VOICE_RUN_TOOLS)
+        assert not given & ({"terminal", "process"} | FORBIDDEN_VOICE_TOOLS)
+
+    @pytest.mark.asyncio
+    async def test_a_plain_run_through_the_real_create_agent_keeps_platform_toolsets(self):
+        adapter = _adapter()
+        ready = threading.Event()
+        built = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+                self.session_prompt_tokens = self.session_completion_tokens = self.session_total_tokens = 0
+
+            def run_conversation(self, **_):
+                ready.set()
+                return {"final_response": "ok"}
+
+        with patch("gateway.run._load_gateway_config", return_value={}), \
+                patch("hermes_cli.tools_config._get_platform_tools", return_value={"hermes-api-server", "web"}), \
+                patch("gateway.run._resolve_runtime_agent_kwargs", return_value={}), \
+                patch("gateway.run._resolve_gateway_model", return_value="m"), \
+                patch("gateway.run._current_max_iterations", return_value=3), \
+                patch("gateway.run.GatewayRunner._load_reasoning_config", return_value=None), \
+                patch("gateway.run.GatewayRunner._load_fallback_model", return_value=None), \
+                patch.object(adapter, "_ensure_session_db", return_value=None), \
+                patch("run_agent.AIAgent", FakeAgent):
+            async with TestClient(TestServer(_app(adapter))) as cli:
+                resp = await cli.post("/v1/runs", json={"input": "hi"})
+                assert resp.status == 202
+                assert await _wait(ready)
+        assert built["enabled_toolsets"] == ["hermes-api-server", "web"]
 
     def test_registered_toolset_only_removes_tools_never_adds(self):
         adapter = _adapter()

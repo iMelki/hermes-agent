@@ -1447,17 +1447,22 @@ _permanent_approved: set = set()
 _approval_ids = itertools.count(1)
 
 
-def compute_approval_digest(data: dict) -> str:
+def redact_approval_command(data: dict) -> str:
+    """The pending command with credentials redacted (the form a client may see)."""
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(str((data or {}).get("command") or ""), force=True)
+
+
+def compute_approval_digest(data: dict, redacted_command: Optional[str] = None) -> str:
     """Fingerprint of one specific pending approval, as a client would show it.
 
     Covers the full redacted command, the description and the approval's own
     ``approval_id`` (so an identical command queued later has a different
-    digest). Redaction and hashing are done here once, when the entry is
-    created; resolving an approval only compares the stored result.
+    digest). Redaction and hashing are done once, when the entry is created;
+    answering or listing an approval only reads the stored results.
     """
-    from agent.redact import redact_sensitive_text
-
-    command = redact_sensitive_text(str((data or {}).get("command") or ""), force=True)
+    command = redacted_command if redacted_command is not None else redact_approval_command(data)
     description = str((data or {}).get("description") or "")
     payload = json.dumps(
         [command, description, (data or {}).get("approval_id")],
@@ -1479,10 +1484,14 @@ class _ApprovalEntry:
         # shown, not only to the entry's text: two identical commands queued
         # one after the other get different ids.
         data["approval_id"] = next(_approval_ids)
-        # Computed once, here (on the agent thread, outside the queue lock), and
-        # stored. Answering an approval compares this value and does no
-        # redaction or hashing of the command while the lock is held.
-        data["approval_digest"] = compute_approval_digest(data)
+        # Redacted and hashed once, here (on the agent thread, outside the queue
+        # lock), and stored. Listing approvals returns the stored redacted
+        # command and answering one compares the stored digest, so neither does
+        # any redaction or hashing of the command, on the event loop or under
+        # the lock.
+        redacted = redact_approval_command(data)
+        data["approval_command"] = redacted
+        data["approval_digest"] = compute_approval_digest(data, redacted_command=redacted)
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
         # Optional free-text reason supplied with an explicit deny
         # (``/deny <reason>``) so the agent can adapt instead of only

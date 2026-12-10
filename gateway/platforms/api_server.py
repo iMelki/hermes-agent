@@ -659,13 +659,18 @@ RUN_TOOL_PROFILES = ("voice",)
 
 
 def _approval_fields(data: Dict[str, Any]) -> "tuple[str, str]":
-    """The redacted command and the description of one pending approval."""
-    # Same redactor as gateway.run._redact_approval_command, called directly so
-    # the digest does not pull in the whole gateway runner.
-    return (
-        redact_sensitive_text(str((data or {}).get("command") or ""), force=True),
-        str((data or {}).get("description") or ""),
-    )
+    """The redacted command and the description of one pending approval.
+
+    Entries created by ``tools.approval`` carry the redacted command already
+    (``approval_command``), so listing approvals does no redaction on the event
+    loop. The fallback redacts a payload that was not queued through that module.
+    """
+    stored = (data or {}).get("approval_command")
+    if isinstance(stored, str):
+        command = stored
+    else:
+        command = redact_sensitive_text(str((data or {}).get("command") or ""), force=True)
+    return command, str((data or {}).get("description") or "")
 
 
 def _approval_digest(data: Dict[str, Any]) -> str:
@@ -4501,6 +4506,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     # The digest names exactly this command and description, so
                     # a client can later answer only what it was shown.
                     event["digest"] = _approval_digest(event)
+                    # The stored redacted copy is for the approvals list; the
+                    # event carries its own ``command`` below.
+                    event.pop("approval_command", None)
                     if "command" in event:
                         from gateway.run import _redact_approval_command
 
