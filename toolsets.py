@@ -97,7 +97,6 @@ VOICE_RUN_TOOLS = [
     "read_file", "search_files",
     "session_search",
     "skills_list", "skill_view",
-    "terminal", "process",
 ]
 
 # Core toolset definitions
@@ -405,13 +404,15 @@ TOOLSETS = {
     },
 
     # Fixed tool list for runs started from a voice console (POST /v1/runs with
-    # tool_profile "voice"). Reading, searching and the approval-gated terminal
-    # only: no file writes or patches, browser automation, scheduled jobs, code
-    # execution, delegation, skill or memory writes, or Home Assistant calls.
-    # The API server narrows it further to what the platform already enables,
-    # and refuses the profile unless approvals are enforced.
+    # tool_profile "voice"). Strictly read-only: reading files, searching and
+    # looking things up on the web. No terminal or process tool (a shell is not
+    # read-only whatever a command-approval list says), no file writes or
+    # patches, browser automation, scheduled jobs, code execution, delegation,
+    # skill or memory writes, or Home Assistant calls. The API server narrows it
+    # further to what the platform already enables, and still refuses the
+    # profile unless approvals are enforced.
     "hermes-voice": {
-        "description": "Read-only research tools plus the approval-gated terminal, for voice-started runs",
+        "description": "Read-only research tools (no shell, no writes), for voice-started runs",
         "tools": list(VOICE_RUN_TOOLS),
         "includes": []
     },

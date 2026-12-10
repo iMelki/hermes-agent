@@ -13,6 +13,7 @@ import fnmatch
 import functools
 import hashlib
 import itertools
+import json
 import logging
 import os
 import re
@@ -1446,6 +1447,26 @@ _permanent_approved: set = set()
 _approval_ids = itertools.count(1)
 
 
+def compute_approval_digest(data: dict) -> str:
+    """Fingerprint of one specific pending approval, as a client would show it.
+
+    Covers the full redacted command, the description and the approval's own
+    ``approval_id`` (so an identical command queued later has a different
+    digest). Redaction and hashing are done here once, when the entry is
+    created; resolving an approval only compares the stored result.
+    """
+    from agent.redact import redact_sensitive_text
+
+    command = redact_sensitive_text(str((data or {}).get("command") or ""), force=True)
+    description = str((data or {}).get("description") or "")
+    payload = json.dumps(
+        [command, description, (data or {}).get("approval_id")],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("event", "data", "result", "reason")
@@ -1458,6 +1479,10 @@ class _ApprovalEntry:
         # shown, not only to the entry's text: two identical commands queued
         # one after the other get different ids.
         data["approval_id"] = next(_approval_ids)
+        # Computed once, here (on the agent thread, outside the queue lock), and
+        # stored. Answering an approval compares this value and does no
+        # redaction or hashing of the command while the lock is held.
+        data["approval_digest"] = compute_approval_digest(data)
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
         # Optional free-text reason supplied with an explicit deny
         # (``/deny <reason>``) so the agent can adapt instead of only

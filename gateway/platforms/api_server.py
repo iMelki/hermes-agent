@@ -669,18 +669,19 @@ def _approval_fields(data: Dict[str, Any]) -> "tuple[str, str]":
 
 
 def _approval_digest(data: Dict[str, Any]) -> str:
-    """Stable fingerprint of one specific pending approval.
+    """The digest of one pending approval, as stored when the entry was created.
 
-    Covers the full redacted command and the description, never the shortened
-    view, so two commands that only differ in a hidden tail never share one.
-    It also covers the approval's own id, so an identical command queued later
-    (after the first was answered or timed out) has a different digest and an
-    old answer cannot land on it.
+    Entries created by ``tools.approval`` carry it already (``approval_digest``),
+    so reading it costs nothing and, importantly, answering an approval never
+    redacts or hashes the command under the queue lock. The fallback computes it
+    for a payload that was not queued through that module.
     """
-    command, description = _approval_fields(data)
-    approval_id = (data or {}).get("approval_id")
-    payload = json.dumps([command, description, approval_id], ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+    stored = (data or {}).get("approval_digest")
+    if isinstance(stored, str) and stored:
+        return stored
+    from tools.approval import compute_approval_digest
+
+    return compute_approval_digest(data)
 
 
 def _approval_view(data: Dict[str, Any], position: int) -> Dict[str, Any]:
@@ -1469,7 +1470,7 @@ class APIServerAdapter(BasePlatformAdapter):
         name = "hermes-voice-" + hashlib.sha1(",".join(tools).encode("utf-8")).hexdigest()[:8]
         create_custom_toolset(
             name,
-            "Voice-started run: read-only research plus the approval-gated terminal",
+            "Voice-started run: read-only research tools only (no shell, no writes)",
             tools=tools,
         )
         return name

@@ -8,6 +8,7 @@ are really enforced. Every refusal here is checked to change nothing.
 import hashlib
 import json
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +25,7 @@ from tools import approval as approval_mod
 from toolsets import TOOLSETS, VOICE_RUN_TOOLS
 
 FORBIDDEN_VOICE_TOOLS = {
+    "terminal", "process",
     "write_file", "patch", "execute_code", "delegate_task", "cronjob", "memory",
     "skill_manage", "send_message", "todo", "image_generate",
     "browser_navigate", "browser_click", "browser_type", "browser_cdp",
@@ -299,6 +301,91 @@ class TestExpectedDigest:
         assert entry.result is None
 
 
+def _redactor_that_refuses_the_pending_command(command_text: str):
+    """A redactor stand-in that fails if it is ever handed the pending command.
+
+    Redaction of the fixed error text in a response body is fine and still runs;
+    what must never happen is redacting or hashing the command while answering.
+    """
+    from agent.redact import redact_sensitive_text as real
+
+    def spy(value, *args, **kwargs):
+        if command_text in str(value):
+            raise AssertionError("the pending command was redacted while an approval was answered")
+        return real(value, *args, **kwargs)
+
+    return spy
+
+
+class TestDigestComputedOnce:
+    def test_digest_is_stored_when_the_entry_is_created(self):
+        (entry,) = _queue("run_bind_stored", ("echo hi", "d"))
+        stored = entry.data["approval_digest"]
+        assert stored == _approval_digest({"command": "echo hi", "description": "d", "approval_id": entry.data["approval_id"]})
+        assert _approval_digest(entry.data) == stored
+
+    @pytest.mark.asyncio
+    async def test_resolving_does_no_redaction_work(self):
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_noredact")
+        (entry,) = _queue("run_bind_noredact", ("rm -rf build", "recursive delete"))
+        digest = _digest(entry)
+
+        forbidden = _redactor_that_refuses_the_pending_command("rm -rf build")
+
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            with patch("agent.redact.redact_sensitive_text", forbidden), \
+                    patch("gateway.platforms.api_server.redact_sensitive_text", forbidden):
+                resp = await cli.post(
+                    "/v1/runs/run_bind_noredact/approval",
+                    json={"choice": "once", "expected_digest": digest},
+                )
+        assert resp.status == 200
+        assert entry.result == "once"
+
+    @pytest.mark.asyncio
+    async def test_mismatch_path_does_no_redaction_work_either(self):
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_noredact2")
+        (entry,) = _queue("run_bind_noredact2", ("secret-command-text", "da"))
+        forbidden = _redactor_that_refuses_the_pending_command("secret-command-text")
+
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            with patch("agent.redact.redact_sensitive_text", forbidden), \
+                    patch("gateway.platforms.api_server.redact_sensitive_text", forbidden):
+                resp = await cli.post(
+                    "/v1/runs/run_bind_noredact2/approval",
+                    json={"choice": "once", "expected_digest": "0" * 32},
+                )
+        assert resp.status == 409
+        assert entry.result is None
+
+    @pytest.mark.asyncio
+    async def test_a_200000_character_command_is_answered_promptly_and_holds_the_lock_briefly(self):
+        adapter = _adapter()
+        _register_run(adapter, "run_bind_huge")
+        huge = "echo " + "x" * 200_000
+        (entry,) = _queue("run_bind_huge", (huge, "very long"))  # redaction happens here, once
+        digest = _digest(entry)
+        # The queue lock is held only for a stored-value comparison.
+        started = time.perf_counter()
+        seen = []
+        result = approval_mod.resolve_gateway_approval(
+            "run_bind_huge", "once", head_matches=lambda data: seen.append(1) or data["approval_digest"] == "nope"
+        )
+        assert result == approval_mod.APPROVAL_HEAD_MISMATCH and seen == [1]
+        assert time.perf_counter() - started < 0.05
+        async with TestClient(TestServer(_app(adapter))) as cli:
+            started = time.perf_counter()
+            resp = await cli.post(
+                "/v1/runs/run_bind_huge/approval",
+                json={"choice": "once", "expected_digest": digest},
+            )
+            elapsed = time.perf_counter() - started
+        assert resp.status == 200 and entry.result == "once"
+        assert elapsed < 1.0
+
+
 class TestApprovalEventDigest:
     def test_digest_is_stable_and_covers_command_and_description(self):
         base = {"command": "ls", "description": "list", "approval_id": 7}
@@ -389,6 +476,43 @@ class TestVoiceProfile:
         assert not FORBIDDEN_VOICE_TOOLS & set(VOICE_RUN_TOOLS)
         assert not FORBIDDEN_VOICE_TOOLS & set(TOOLSETS["hermes-voice"]["tools"])
         assert TOOLSETS["hermes-voice"]["includes"] == []
+
+    def test_resolved_voice_tool_list_has_no_shell_or_process_tool(self):
+        """What the agent is actually given under the voice profile, resolved the way it is at start."""
+        from model_tools import get_tool_definitions
+
+        adapter = _adapter()
+        with patch("gateway.run._load_gateway_config", return_value={}), \
+                patch("hermes_cli.tools_config._get_platform_tools", return_value={"hermes-api-server"}):
+            name = adapter._voice_toolset_name()
+        assert name
+        given = {
+            tool["function"]["name"]
+            for tool in get_tool_definitions(enabled_toolsets=[name], quiet_mode=True)
+        }
+        assert given  # the file and skill tools are really there
+        assert not given & {"terminal", "process"}
+        assert not given & FORBIDDEN_VOICE_TOOLS
+        assert given <= set(VOICE_RUN_TOOLS)
+
+    def test_a_terminal_call_is_refused_under_the_voice_profile(self):
+        """The agent loop refuses any call whose name is not in the tools it was given."""
+        from types import SimpleNamespace
+
+        from model_tools import get_tool_definitions
+        from run_agent import AIAgent
+
+        adapter = _adapter()
+        with patch("gateway.run._load_gateway_config", return_value={}), \
+                patch("hermes_cli.tools_config._get_platform_tools", return_value={"hermes-api-server"}):
+            name = adapter._voice_toolset_name()
+        # Same derivation as agent init: the names of the tool definitions it was given.
+        valid = {tool["function"]["name"] for tool in get_tool_definitions(enabled_toolsets=[name], quiet_mode=True)}
+        repair = AIAgent._repair_tool_call.__get__(SimpleNamespace(valid_tool_names=valid), AIAgent)
+        for called in ("terminal", "process", "Terminal_tool", "ProcessTool"):
+            assert called not in valid
+            # The loop treats a name that is neither valid nor repairable as an invalid call.
+            assert repair(called) is None, called
 
     def test_registered_toolset_only_removes_tools_never_adds(self):
         adapter = _adapter()
