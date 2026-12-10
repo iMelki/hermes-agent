@@ -4832,10 +4832,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 not isinstance(expected_digest, str)
                 or not expected_digest
                 or len(expected_digest) > APPROVAL_DIGEST_MAX_CHARS
+                # hmac.compare_digest raises TypeError on non-ASCII text.
+                or not expected_digest.isascii()
             ):
                 return web.json_response(
                     _openai_error(
-                        "'expected_digest' must be a non-empty string of at most "
+                        "'expected_digest' must be a non-empty ASCII string of at most "
                         f"{APPROVAL_DIGEST_MAX_CHARS} characters",
                         param="expected_digest",
                         code="invalid_expected_digest",

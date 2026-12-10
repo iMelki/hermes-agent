@@ -191,7 +191,7 @@ class TestExpectedDigest:
         assert entry.result is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("bad", ["", 5, ["x"], "x" * 129])
+    @pytest.mark.parametrize("bad", ["", 5, ["x"], "x" * 129, "é"])
     async def test_malformed_digest_is_a_400_and_changes_nothing(self, bad):
         adapter = _adapter()
         _register_run(adapter, "run_bind_bad")
