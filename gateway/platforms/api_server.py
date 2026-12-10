@@ -17,6 +17,7 @@ Exposes an HTTP server with endpoints:
 - POST /v1/runs                    — start a run, returns run_id immediately (202)
 - GET  /v1/runs/{run_id}           — retrieve current run status
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
+- GET  /v1/runs/{run_id}/approvals — list pending run approvals, oldest first
 - POST /v1/runs/{run_id}/approval — resolve a pending run approval
 - POST /v1/runs/{run_id}/stop       — interrupt a running agent
 - GET  /health                     — health check
@@ -646,6 +647,49 @@ def _redact_api_error_text(value: Any, *, limit: int | None = None) -> str:
     return redacted
 
 
+# Longest command / description text the approvals list returns in full. A
+# longer command is cut for display only; its digest still covers every byte,
+# and the entry says ``command_truncated`` so a client can refuse to approve it.
+APPROVAL_COMMAND_VIEW_CHARS = 4000
+APPROVAL_DESCRIPTION_VIEW_CHARS = 1000
+APPROVAL_DIGEST_MAX_CHARS = 128
+
+# Tool profiles a run may ask for. Only "voice" exists: see toolsets.VOICE_RUN_TOOLS.
+RUN_TOOL_PROFILES = ("voice",)
+
+
+def _approval_fields(data: Dict[str, Any]) -> "tuple[str, str]":
+    """The redacted command and the description of one pending approval."""
+    # Same redactor as gateway.run._redact_approval_command, called directly so
+    # the digest does not pull in the whole gateway runner.
+    return (
+        redact_sensitive_text(str((data or {}).get("command") or ""), force=True),
+        str((data or {}).get("description") or ""),
+    )
+
+
+def _approval_digest(data: Dict[str, Any]) -> str:
+    """Stable fingerprint of what a person is shown for one approval.
+
+    Covers the full redacted command and the description, never the shortened
+    view, so two commands that only differ in a hidden tail never share one.
+    """
+    command, description = _approval_fields(data)
+    payload = json.dumps([command, description], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _approval_view(data: Dict[str, Any], position: int) -> Dict[str, Any]:
+    command, description = _approval_fields(data)
+    return {
+        "position": position,
+        "digest": _approval_digest(data),
+        "command": command[:APPROVAL_COMMAND_VIEW_CHARS],
+        "command_truncated": len(command) > APPROVAL_COMMAND_VIEW_CHARS,
+        "description": description[:APPROVAL_DESCRIPTION_VIEW_CHARS],
+    }
+
+
 def _openai_error(message: str, err_type: str = "invalid_request_error", param: str = None, code: str = None) -> Dict[str, Any]:
     """OpenAI-style error envelope."""
     return {
@@ -1270,6 +1314,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_complete_callback=None,
         gateway_session_key: Optional[str] = None,
         route: Optional[Dict[str, Any]] = None,
+        enabled_toolsets_override: Optional[List[str]] = None,
     ) -> Any:
         """
         Create an AIAgent instance using the gateway's runtime config.
@@ -1363,7 +1408,12 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         user_config = _load_gateway_config()
-        enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
+        if enabled_toolsets_override is not None:
+            # A narrowed run (see ``_voice_toolset_name``) replaces the
+            # platform toolsets; it never adds to them.
+            enabled_toolsets = list(enabled_toolsets_override)
+        else:
+            enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
 
         max_iterations = _current_max_iterations()
 
@@ -1391,6 +1441,34 @@ class APIServerAdapter(BasePlatformAdapter):
             gateway_session_key=gateway_session_key,
         )
         return agent
+
+    def _voice_toolset_name(self) -> Optional[str]:
+        """Register and return the toolset for ``tool_profile: "voice"``.
+
+        The tools are ``VOICE_RUN_TOOLS`` that this platform already enables, so
+        the profile can only remove tools from the configured set. Returns None
+        when nothing is left. The name carries a hash of the tool list because
+        tool definitions are cached per toolset name.
+        """
+        from gateway.run import _load_gateway_config
+        from hermes_cli.tools_config import _get_platform_tools
+        from toolsets import VOICE_RUN_TOOLS, create_custom_toolset, resolve_multiple_toolsets
+
+        configured = set(
+            resolve_multiple_toolsets(
+                sorted(_get_platform_tools(_load_gateway_config(), "api_server"))
+            )
+        )
+        tools = [t for t in VOICE_RUN_TOOLS if t in configured]
+        if not tools:
+            return None
+        name = "hermes-voice-" + hashlib.sha1(",".join(tools).encode("utf-8")).hexdigest()[:8]
+        create_custom_toolset(
+            name,
+            "Voice-started run: read-only research plus the approval-gated terminal",
+            tools=tools,
+        )
+        return name
 
     # ------------------------------------------------------------------
     # HTTP Handlers
@@ -1505,6 +1583,14 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
 
+        try:
+            from tools.approval import _get_approval_mode, approvals_enforced
+
+            approvals = {"mode": _get_approval_mode(), "enforced": approvals_enforced()}
+        except Exception:
+            # Unknown means not enforced, so clients that need approvals refuse.
+            approvals = {"mode": "unknown", "enforced": False}
+
         return web.json_response({
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
@@ -1513,6 +1599,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "type": "bearer",
                 "required": bool(self._api_key),
             },
+            "approvals": approvals,
             "runtime": {
                 "mode": "server_agent",
                 "tool_execution": "server",
@@ -1533,6 +1620,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_events_sse": True,
                 "run_stop": True,
                 "run_approval_response": True,
+                "run_pending_approvals": True,
+                "approval_expected_digest": True,
+                "run_tool_profiles": list(RUN_TOOL_PROFILES),
                 "tool_progress_events": True,
                 "approval_events": True,
                 "session_resources": True,
@@ -1558,6 +1648,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "runs": {"method": "POST", "path": "/v1/runs"},
                 "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                 "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
+                "run_approvals": {"method": "GET", "path": "/v1/runs/{run_id}/approvals"},
                 "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
                 "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
                 "skills": {"method": "GET", "path": "/v1/skills"},
@@ -4239,6 +4330,40 @@ class APIServerAdapter(BasePlatformAdapter):
         if not user_message:
             return web.json_response(_openai_error("No user message found in input"), status=400)
 
+        # Optional narrowed run. Checked before anything is created so a refused
+        # request leaves no run behind.
+        tool_profile = body.get("tool_profile")
+        voice_toolset: Optional[str] = None
+        if tool_profile is not None:
+            if not isinstance(tool_profile, str) or tool_profile not in RUN_TOOL_PROFILES:
+                return web.json_response(
+                    _openai_error(
+                        "Unknown tool_profile; expected one of: " + ", ".join(RUN_TOOL_PROFILES),
+                        param="tool_profile",
+                        code="unknown_tool_profile",
+                    ),
+                    status=400,
+                )
+            from tools.approval import approvals_enforced
+
+            if not approvals_enforced():
+                return web.json_response(
+                    _openai_error(
+                        "tool_profile 'voice' needs approvals.mode 'manual' with no bypass active",
+                        code="approvals_not_enforced",
+                    ),
+                    status=409,
+                )
+            voice_toolset = self._voice_toolset_name()
+            if voice_toolset is None:
+                return web.json_response(
+                    _openai_error(
+                        "None of the voice tools are enabled for the api_server platform",
+                        code="voice_toolset_unavailable",
+                    ),
+                    status=409,
+                )
+
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
 
@@ -4358,6 +4483,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     tool_progress_callback=event_cb,
                     gateway_session_key=gateway_session_key,
                     route=route,
+                    enabled_toolsets_override=[voice_toolset] if voice_toolset else None,
                 )
                 self._active_run_agents[run_id] = agent
 
@@ -4367,6 +4493,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     # SSE/API event stream — same egress bug as #48456, second
                     # transport: API/desktop clients would otherwise receive the
                     # raw command Tirith flagged. Reuse the gateway seam.
+                    # The digest names exactly this command and description, so
+                    # a client can later answer only what it was shown.
+                    event["digest"] = _approval_digest(event)
                     if "command" in event:
                         from gateway.run import _redact_approval_command
 
@@ -4618,6 +4747,34 @@ class APIServerAdapter(BasePlatformAdapter):
         return response
 
 
+    async def _handle_run_approvals(self, request: "web.Request") -> "web.Response":
+        """GET /v1/runs/{run_id}/approvals — pending approvals, oldest first.
+
+        The first entry is the one a plain ``POST .../approval`` would answer.
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        run_id = request.match_info["run_id"]
+        if self._run_statuses.get(run_id) is None:
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+
+        approval_session_key = self._run_approval_sessions.get(run_id)
+        try:
+            from tools.approval import snapshot_gateway_approvals
+
+            pending = snapshot_gateway_approvals(approval_session_key) if approval_session_key else []
+            data = [_approval_view(item, i + 1) for i, item in enumerate(pending)]
+        except Exception as exc:
+            logger.exception("[api_server] approval listing failed for run %s", run_id)
+            return web.json_response(_openai_error(str(exc)), status=500)
+
+        return web.json_response({"object": "list", "run_id": run_id, "data": data})
+
     async def _handle_run_approval(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/approval — resolve a pending run approval."""
         auth_err = self._check_auth(request)
@@ -4664,17 +4821,67 @@ class APIServerAdapter(BasePlatformAdapter):
             _coerce_request_bool(body.get("all"), default=False)
             or _coerce_request_bool(body.get("resolve_all"), default=False)
         )
-        try:
-            from tools.approval import resolve_gateway_approval
 
+        # Optional guard: answer only the approval the client showed. The check
+        # runs under the same lock that resolves, so the queue cannot change
+        # between the check and the answer.
+        expected_digest = body.get("expected_digest")
+        head_matches = None
+        if expected_digest is not None:
+            if (
+                not isinstance(expected_digest, str)
+                or not expected_digest
+                or len(expected_digest) > APPROVAL_DIGEST_MAX_CHARS
+            ):
+                return web.json_response(
+                    _openai_error(
+                        "'expected_digest' must be a non-empty string of at most "
+                        f"{APPROVAL_DIGEST_MAX_CHARS} characters",
+                        param="expected_digest",
+                        code="invalid_expected_digest",
+                    ),
+                    status=400,
+                )
+            if resolve_all:
+                return web.json_response(
+                    _openai_error(
+                        "'expected_digest' answers one approval and cannot be combined with 'all'",
+                        param="expected_digest",
+                        code="invalid_expected_digest",
+                    ),
+                    status=400,
+                )
+
+            def head_matches(data: Dict[str, Any]) -> bool:
+                return hmac.compare_digest(_approval_digest(data), expected_digest)
+
+        try:
+            from tools.approval import (
+                APPROVAL_HEAD_MISMATCH,
+                resolve_gateway_approval,
+                snapshot_gateway_approvals,
+            )
+
+            resolve_kwargs: Dict[str, Any] = {"resolve_all": resolve_all}
+            if head_matches is not None:
+                resolve_kwargs["head_matches"] = head_matches
             resolved = resolve_gateway_approval(
                 approval_session_key,
                 choice,
-                resolve_all=resolve_all,
+                **resolve_kwargs,
             )
         except Exception as exc:
             logger.exception("[api_server] approval resolution failed for run %s", run_id)
             return web.json_response(_openai_error(str(exc)), status=500)
+
+        if resolved == APPROVAL_HEAD_MISMATCH:
+            current = snapshot_gateway_approvals(approval_session_key)
+            payload = _openai_error(
+                "The oldest pending approval is not the one that was shown; nothing was answered",
+                code="approval_head_changed",
+            )
+            payload["current_digest"] = _approval_digest(current[0]) if current else None
+            return web.json_response(payload, status=409)
 
         if resolved <= 0:
             return web.json_response(
@@ -4879,6 +5086,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_post("/v1/runs", self._handle_runs)
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
+            self._app.router.add_get("/v1/runs/{run_id}/approvals", self._handle_run_approvals)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
             # Store the adapter after native routes are registered. Local Hermes-Relay

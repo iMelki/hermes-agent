@@ -90,6 +90,16 @@ _HERMES_WEBHOOK_SAFE_TOOLS = [
 ]
 
 
+# Tools a voice-started API run may use. Single source of truth for the
+# "hermes-voice" toolset below and for the API server's profile narrowing.
+VOICE_RUN_TOOLS = [
+    "web_search", "web_extract",
+    "read_file", "search_files",
+    "session_search",
+    "skills_list", "skill_view",
+    "terminal", "process",
+]
+
 # Core toolset definitions
 # These can include individual tools or reference other toolsets
 TOOLSETS = {
@@ -391,6 +401,18 @@ TOOLSETS = {
             "session_search",
             "execute_code", "delegate_task",
         ],
+        "includes": []
+    },
+
+    # Fixed tool list for runs started from a voice console (POST /v1/runs with
+    # tool_profile "voice"). Reading, searching and the approval-gated terminal
+    # only: no file writes or patches, browser automation, scheduled jobs, code
+    # execution, delegation, skill or memory writes, or Home Assistant calls.
+    # The API server narrows it further to what the platform already enables,
+    # and refuses the profile unless approvals are enforced.
+    "hermes-voice": {
+        "description": "Read-only research tools plus the approval-gated terminal, for voice-started runs",
+        "tools": list(VOICE_RUN_TOOLS),
         "includes": []
     },
 
