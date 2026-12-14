@@ -19,18 +19,25 @@ def _pending(name):
     return AuthorityRefusal('runtime_draining', field='profile', detail='the profile lookup is slow; retry')
 
 
+def _authorized(result, name):
+    """A profile-match answer is an authorization. Fresh or within the TTL only: a value past
+    the TTL (the refresh did not land in time) is a retryable refusal, never the stale bool."""
+    from gateway.profile_fs_cache import CACHED, FRESH
+    if result.state not in (FRESH, CACHED):
+        raise _pending(name)
+    return result.value
+
+
 async def profile_matches_home_off_loop(name, home) -> bool:
     """``profile_matches_home(name, home)``: swept off the loop, cached for the TTL
-    (``gateway.profile_fs_cache``). A late sweep with no earlier answer raises a retryable
-    ``runtime_draining`` refusal instead of guessing."""
+    (``gateway.profile_fs_cache``). A late sweep, or an entry past its TTL whose refresh did
+    not land in time, raises a retryable ``runtime_draining`` refusal instead of guessing."""
     from gateway.profile_fs_cache import profile_fs_cache
     from hermes_cli.profiles import profile_matches_home
     home = Path(home)
     result = await profile_fs_cache().get(('profile_match', None, str(name), str(home)),
                                           lambda: profile_matches_home(name, home))
-    if not result.known:
-        raise _pending(name)
-    return bool(result.value)
+    return bool(_authorized(result, name))
 
 
 def _matching_ids(name, profile_ids) -> frozenset:
@@ -40,11 +47,9 @@ def _matching_ids(name, profile_ids) -> frozenset:
 
 async def matching_profile_ids(name, profile_ids: Iterable[str]) -> frozenset:
     """The ids among *profile_ids* whose home *name* refers to, resolved in ONE off-loop sweep
-    (cached for the TTL). A late sweep with no earlier answer raises a retryable refusal."""
+    (cached for the TTL). A late sweep, or an entry past its TTL, raises a retryable refusal."""
     from gateway.profile_fs_cache import profile_fs_cache
     ids = tuple(dict.fromkeys(str(pid) for pid in profile_ids))
     result = await profile_fs_cache().get(('profile_match_set', None, str(name), ids),
                                           lambda: _matching_ids(name, ids))
-    if not result.known:
-        raise _pending(name)
-    return result.value
+    return _authorized(result, name)

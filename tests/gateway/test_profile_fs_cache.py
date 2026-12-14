@@ -167,6 +167,48 @@ def test_a_late_resweep_serves_the_previous_value_as_stale():
     assert (stale.state, stale.value) == (STALE, 'old')
 
 
+def test_authorization_refuses_once_an_entry_is_past_its_ttl(monkeypatch):
+    """A match older than the TTL is not an authorization, even when the refresh does not land.
+
+    A refresh that does land inside the budget is current: the new answer is used.
+    """
+    from gateway.loop_offload import matching_profile_ids, profile_matches_home_off_loop
+    from hermes_cli import profiles
+    from persistence.core.errors import AuthorityRefusal
+    clock = _Clock()
+    cache = _install(monkeypatch, ProfileFsCache(ttl=30.0, timeout=0.05, clock=clock))
+    gate = threading.Event()
+    phase = {'stall': False, 'answer': True}
+
+    def matches(name, home=None):
+        if phase['stall']:
+            gate.wait()
+        return phase['answer'] and str(home).endswith('/work')
+    monkeypatch.setattr(profiles, 'profile_matches_home', matches)
+
+    async def main():
+        assert await profile_matches_home_off_loop('work', Path('/h/work')) is True
+        assert await matching_profile_ids('work', ['/h/work', '/h/other']) == frozenset({'/h/work'})
+        clock.now = 31.0
+        phase['answer'] = False  # the cached True is past its TTL; the refresh says no
+        assert await profile_matches_home_off_loop('work', Path('/h/work')) is False
+        phase['stall'] = True
+        clock.now = 62.0
+        with pytest.raises(AuthorityRefusal) as match:
+            await profile_matches_home_off_loop('work', Path('/h/work'))
+        with pytest.raises(AuthorityRefusal) as ids:
+            await matching_profile_ids('work', ['/h/work', '/h/other'])
+        gate.set()
+        return match.value.reason, ids.value.reason
+    try:
+        match_reason, ids_reason = asyncio.run(main())
+    finally:
+        gate.set()
+        cache._executor.shutdown(wait=False, cancel_futures=True)
+        pfc.reset_profile_fs_cache()
+    assert (match_reason, ids_reason) == ('runtime_draining', 'runtime_draining')
+
+
 def test_one_sweep_per_key_is_in_flight():
     gate = threading.Event()
     cache = ProfileFsCache(ttl=30.0, timeout=0.05)
