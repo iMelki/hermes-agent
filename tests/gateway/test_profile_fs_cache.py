@@ -257,6 +257,30 @@ def test_valid_settings_are_used():
                                              'profile_sweep_timeout_seconds': 0.5}}) == (5.0, 0.5)
 
 
+def test_client_supplied_keys_cannot_grow_the_cache_without_bound():
+    """Match keys include a profile name the client sends. Past the cap, the least-recent entry goes."""
+    cache = ProfileFsCache(ttl=30.0, timeout=2.0)
+    cap = pfc._MAX_ENTRIES
+
+    async def fill():
+        for i in range(cap + 1):
+            got = await cache.get(('profile_match', None, f'name-{i}', '/h'), lambda i=i: i)
+            assert (got.state, got.value) == (FRESH, i)
+        oldest = ('profile_match', None, 'name-0', '/h')
+        newest = ('profile_match', None, f'name-{cap}', '/h')
+        assert oldest not in cache._entries and newest in cache._entries
+        assert len(cache._entries) == cap
+        # A hit is recent: touching the current oldest keeps it when one more name arrives.
+        survivor = ('profile_match', None, 'name-1', '/h')
+        assert (await cache.get(survivor, lambda: pytest.fail('evicted while inside the cap'))).value == 1
+        await cache.get(('profile_match', None, 'name-extra', '/h'), lambda: 'extra')
+        assert survivor in cache._entries
+        assert ('profile_match', None, 'name-2', '/h') not in cache._entries
+        assert len(cache._entries) == cap
+    asyncio.run(fill())
+    cache._executor.shutdown(wait=False, cancel_futures=True)
+
+
 def test_an_unreadable_config_gives_the_defaults(monkeypatch):
     from hermes_cli import config
     monkeypatch.setattr(config, 'load_config', lambda: (_ for _ in ()).throw(OSError('locked')))

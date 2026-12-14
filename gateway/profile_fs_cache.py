@@ -11,8 +11,11 @@ The gateway loop starved on synchronous filesystem calls (``realpath``/``Path.re
   previous value marked ``stale``, or ``unknown`` when there is none, never ``fresh``;
 * a result is reused for ``profile_fs_cache_ttl_seconds`` (default 30 s), so each profile is
   swept at most once per TTL however often clients ask; one sweep per key is in flight at a time;
+* at most ``_MAX_ENTRIES`` results are kept (least-recently used dropped). Match keys include a
+  client-supplied profile name, so an unbounded map would be a memory leak;
 * a known write (``hermes_cli.profile_file_events``: ``.env`` writers, ``save_config``) drops the
-  home's entries at once.
+  home's entries at once. Edits made outside this process are seen on the next sweep, at most
+  one TTL later.
 
 Settings live in the ``gateway`` config section; an invalid value falls back to the default.
 """
@@ -24,6 +27,7 @@ import logging
 import math
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Hashable, Optional
@@ -32,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TTL_S = 30.0
 DEFAULT_SWEEP_TIMEOUT_S = 2.0
+_MAX_ENTRIES = 256  # owner scopes plus a bounded set of client-supplied match keys
 _TTL_BOUNDS = (1.0, 600.0)
 _TIMEOUT_BOUNDS = (0.05, 4.0)  # always under the 5 s owner-link handshake budget
 
@@ -91,7 +96,7 @@ class ProfileFsCache:
         self._executor = executor or concurrent.futures.ThreadPoolExecutor(
             max_workers=2, thread_name_prefix='hermes-profile-fs')
         self._lock = threading.Lock()
-        self._entries: dict[Hashable, tuple[Any, float]] = {}
+        self._entries: OrderedDict[Hashable, tuple[Any, float]] = OrderedDict()
         self._inflight: dict[Hashable, concurrent.futures.Future] = {}
         self._generation = 0
         self.sweeps = 0  # computations started (observability and tests)
@@ -129,6 +134,9 @@ class ProfileFsCache:
                     return
                 if generation == self._generation:  # no known write since it started
                     self._entries[key] = (done.result(), self._clock())
+                    self._entries.move_to_end(key)
+                    while len(self._entries) > _MAX_ENTRIES:
+                        self._entries.popitem(last=False)
         future.add_done_callback(landed)
         return future
 
@@ -149,8 +157,9 @@ class ProfileFsCache:
         await self._load_settings()
         with self._lock:
             entry = self._entries.get(key)
-        if entry is not None and self._clock() - entry[1] < self.ttl:
-            return Sweep(entry[0], CACHED)
+            if entry is not None and self._clock() - entry[1] < self.ttl:
+                self._entries.move_to_end(key)
+                return Sweep(entry[0], CACHED)
         future = self._start(key, compute)
         try:
             value = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), self.timeout)
