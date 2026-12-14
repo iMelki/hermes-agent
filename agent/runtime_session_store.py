@@ -9,10 +9,12 @@ import asyncio
 import contextlib
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import logging
 import os
 from pathlib import Path
+import socket
 import math
 import queue
 import random
@@ -89,11 +91,33 @@ class OwnerLinkError(WorkerPersistenceError):
         self.code = code
 
 
+def _link_socket_error(exc) -> bool:
+    """True for a failed socket: ``ConnectionError``, ``socket.timeout``, and a bare ``OSError``
+    whose errno is one of those. Other ``OSError``s (permissions, missing files) are not."""
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout)):
+        return True
+    code = getattr(exc, "errno", None)
+    return isinstance(exc, OSError) and code in _SOCKET_ERRNOS
+
+
+_SOCKET_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, name, None) for name in (
+            "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EPIPE", "ETIMEDOUT",
+            "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ENOTCONN",
+            "ESHUTDOWN", "EPROTO",
+        )
+    )
+    if code is not None
+)
+
+
 def owner_link_failure(exc):
     """The :class:`OwnerLinkError` that ``exc`` is or was raised from (``__cause__``/``__context__``), else None.
 
-    A transport error the RPC re-raises unchanged (``ConnectionClosed``/``OSError`` after a send: callers
-    catch that type) carries ``owner_link_code`` instead; it reads as ``OwnerLinkError(code)``."""
+    A transport error the RPC re-raises unchanged (``ConnectionClosed`` or a socket error after a send:
+    callers catch that type) carries ``owner_link_code`` instead; it reads as ``OwnerLinkError(code)``.
+    Any other ``OSError`` propagates with no link code."""
     seen = set()
     while exc is not None and id(exc) not in seen:
         if isinstance(exc, OwnerLinkError):
@@ -327,14 +351,28 @@ class WorkerRPC:
                 link = self._connection()
                 link.send(request_id, message)
             return link.receive(self.rpc_timeout)
-        except (connection_closed, OSError) as exc:
-            # Outcome unknown once sent: surface the error; only an idempotent method is resent.
-            self._drop()
-            exc.owner_link_code = 'link_closed'  # the type callers catch is unchanged; the class rides on it
+        except connection_closed as exc:
+            self._stamp_link_closed(exc)
+            raise
+        except OSError as exc:
+            # A disk or permission error is not a dead socket. Stamping it link_closed made an
+            # idempotent RPC resend, and classified a local failure as infrastructure.
+            if not _link_socket_error(exc):
+                raise
+            self._stamp_link_closed(exc)
+            raise
+        except TimeoutError as exc:
+            # socket.timeout aliases TimeoutError, which is not an OSError on 3.10+.
+            self._stamp_link_closed(exc)
             raise
         except BaseException:
             self._drop()
             raise
+
+    def _stamp_link_closed(self, exc):
+        """Outcome unknown once sent: surface the error; only an idempotent method is resent."""
+        self._drop()
+        exc.owner_link_code = 'link_closed'  # the type callers catch is unchanged; the class rides on it
 
 
 from agent.runtime_session_compression import RuntimeSessionCompressionMixin

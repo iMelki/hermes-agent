@@ -258,6 +258,27 @@ def test_a_link_closed_under_a_call_is_a_structured_owner_link_failure(monkeypat
     assert owner_link_failure(caught.value).code == 'link_closed'
 
 
+def test_a_socket_error_under_a_call_is_a_link_closure(monkeypatch, tmp_path, no_sleep):
+    FakeOwner(monkeypatch, replies=[ConnectionResetError('reset')])
+    with pytest.raises(ConnectionResetError) as caught:
+        WorkerRPC(tmp_path, timeouts=(5.0, 20.0))('worker.persist', pid=-1)
+    assert owner_link_failure(caught.value).code == 'link_closed'
+    # socket.timeout is TimeoutError on 3.10+; a receipt that times out at the socket is a link closure.
+    FakeOwner(monkeypatch, replies=[TimeoutError('timed out')])
+    with pytest.raises(TimeoutError) as timed:
+        WorkerRPC(tmp_path, timeouts=(5.0, 20.0))('worker.persist', pid=-1)
+    assert owner_link_failure(timed.value).code == 'link_closed'
+
+
+def test_a_non_socket_oserror_propagates_and_is_not_resent(monkeypatch, tmp_path, no_sleep):
+    """PermissionError is an OSError. It must not be stamped link_closed, or an idempotent
+    RPC would resend it as infrastructure."""
+    owner = FakeOwner(monkeypatch, replies=[PermissionError('denied'), {'result': {'ok': 1}}])
+    with pytest.raises(PermissionError):
+        WorkerRPC(tmp_path, timeouts=(5.0, 20.0))('worker.adopt', pid=-1)
+    assert len(owner.sent) == 1 and no_sleep == []
+
+
 def test_owner_link_codes_are_closed():
     with pytest.raises(ValueError):
         OwnerLinkError('worker_receipt_timeout')
