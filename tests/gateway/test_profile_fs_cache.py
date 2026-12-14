@@ -1,9 +1,9 @@
 """Profile filesystem sweeps never stall the gateway loop, and are bounded per minute (#2929).
 
 The loop starved on synchronous stat/realpath/.env reads; workers then timed out on the 5 s owner
-handshake. Pinned here with an injected per-call stat delay (8 ms: a busy disk; 2 s: the stalls
-seen on the host): a real websocket handshake to the loop still answers well inside 5 s, a late
-sweep is ``stale``/``unknown`` and never ``fresh``, and the TTL cache bounds stat calls per minute.
+handshake. Pinned here by holding each stat on an event the test releases: a real websocket
+handshake to the loop still answers well inside 5 s, a sweep that is still held when its budget
+ends is ``stale``/``unknown`` and never ``fresh``, and the TTL cache bounds stat calls per minute.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from websockets.sync.client import connect
 
 from gateway import profile_fs_cache as pfc
 from gateway.profile_fs_cache import CACHED, FRESH, STALE, UNKNOWN, ProfileFsCache
+from tests.waiting import async_wait_until
 
 HANDSHAKE_BUDGET_S = 5.0  # the managed worker's owner-link handshake (runtime_session_store)
 
@@ -28,10 +29,14 @@ HANDSHAKE_BUDGET_S = 5.0  # the managed worker's owner-link handshake (runtime_s
 # --- slow filesystem ------------------------------------------------------------------------------------
 
 class _SlowFs:
-    """Every stat/lstat under *root* costs *delay* seconds and is counted."""
+    """Every stat/lstat under *root* is counted and blocks until *hold* is set.
 
-    def __init__(self, monkeypatch, root: Path, delay: float):
-        self.root, self.delay, self.calls = str(root), delay, 0
+    ``hold.wait`` has a deadline so a test that forgets to release fails instead of hanging.
+    The wait is the stand-in for a slow disk; the test decides when the disk answers.
+    """
+
+    def __init__(self, monkeypatch, root: Path, hold: threading.Event):
+        self.root, self.hold, self.calls = str(root), hold, 0
         self._lock = threading.Lock()
         for name in ('stat', 'lstat'):
             monkeypatch.setattr(os, name, self._wrap(getattr(os, name)))
@@ -43,7 +48,7 @@ class _SlowFs:
                 if text.startswith(self.root):
                     with self._lock:
                         self.calls += 1
-                    time.sleep(self.delay)
+                    self.hold.wait(timeout=5)
             return real(path, *args, **kwargs)
         return slow
 
@@ -84,7 +89,7 @@ async def _sweep(name, homes):
     return 'answered'
 
 
-def _handshake_during_sweeps(profiles, cache):
+def _handshake_during_sweeps(profiles, cache, slow, *, release_after_handshake: threading.Event | None):
     _root, homes = profiles
 
     async def hello(ws):
@@ -94,26 +99,32 @@ def _handshake_during_sweeps(profiles, cache):
         async with serve(hello, '127.0.0.1', 0) as server:
             port = next(iter(server.sockets)).getsockname()[1]
             sweeps = [asyncio.create_task(_sweep(name, homes.values())) for name in homes]
-            await asyncio.sleep(0.05)  # the sweeps are under way
+            await async_wait_until(lambda: slow.calls > 0, timeout=5, what="a profile sweep to reach a stat")
             latency = await asyncio.to_thread(_handshake, port)
+            if release_after_handshake is not None:
+                release_after_handshake.set()
             outcomes = await asyncio.gather(*sweeps)
         return latency, outcomes
     return asyncio.run(main())
 
 
 def test_handshakes_answer_while_every_stat_costs_8ms(profiles, monkeypatch):
-    slow = _SlowFs(monkeypatch, profiles[0], 0.008)
+    release = threading.Event()
+    slow = _SlowFs(monkeypatch, profiles[0], release)
     cache = _install(monkeypatch, ProfileFsCache(ttl=30.0, timeout=2.0))
-    latency, outcomes = _handshake_during_sweeps(profiles, cache)
+    # Stats stay held through the handshake, then the test lets them finish inside the 2 s budget.
+    latency, outcomes = _handshake_during_sweeps(profiles, cache, slow, release_after_handshake=release)
     assert latency < 1.0, latency
-    assert outcomes == ['answered'] * 3  # a busy disk is still inside the budget: fresh answers
+    assert outcomes == ['answered'] * 3  # a held disk that is released in budget still answers fresh
     assert slow.calls > 0
 
 
 def test_handshakes_answer_while_every_stat_costs_2s(profiles, monkeypatch):
-    slow = _SlowFs(monkeypatch, profiles[0], 2.0)
+    release = threading.Event()
+    slow = _SlowFs(monkeypatch, profiles[0], release)
     cache = _install(monkeypatch, ProfileFsCache(ttl=30.0, timeout=0.5))
-    latency, outcomes = _handshake_during_sweeps(profiles, cache)
+    latency, outcomes = _handshake_during_sweeps(profiles, cache, slow, release_after_handshake=None)
+    release.set()
     assert latency < HANDSHAKE_BUDGET_S, latency
     assert latency < 1.0, latency  # the loop never waited on a stat
     # Late sweeps never answer as fresh: with no earlier result they refuse, retryably.
@@ -143,7 +154,7 @@ def test_a_late_sweep_is_stale_or_unknown_never_fresh():
     async def main():
         first = await cache.get(('k', '/h'), slow_compute)
         gate.set()
-        await asyncio.sleep(0.2)  # the late sweep lands and fills the cache
+        await async_wait_until(lambda: ('k', '/h') in cache._entries, timeout=5, what="the late sweep to fill the cache")
         second = await cache.get(('k', '/h'), slow_compute)
         return first, second
     first, second = asyncio.run(main())
@@ -370,7 +381,8 @@ def test_a_slow_owner_scope_keeps_the_loop_serving(tmp_path, monkeypatch):
     from gateway import session_authorities as sa
     home = tmp_path / 'p'
     home.mkdir()
-    monkeypatch.setattr(sa, '_prepare_owner_scope', lambda h: (time.sleep(1.5), ({}, None))[1])
+    release = threading.Event()
+    monkeypatch.setattr(sa, '_prepare_owner_scope', lambda h: (release.wait(timeout=5), ({}, None))[1])
     from gateway import run
     from contextlib import nullcontext
     monkeypatch.setattr(run, '_profile_runtime_scope', lambda *a, **k: nullcontext())
@@ -383,7 +395,9 @@ def test_a_slow_owner_scope_keeps_the_loop_serving(tmp_path, monkeypatch):
         async def heartbeat():
             while True:
                 ticks.append(time.monotonic())
-                await asyncio.sleep(0.05)
+                if len(ticks) > 10:
+                    release.set()
+                await asyncio.sleep(0)
         beat = asyncio.create_task(heartbeat())
         async with sa.async_owner_scope(authority):
             pass

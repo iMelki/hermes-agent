@@ -700,6 +700,23 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
             session_id, None, accepted.get('refused_turn_boundary_row_id'))
 
 
+_NOT_A_WORKER_FAILURE = object()
+
+
+def _note_worker_failure(frame, infrastructure):
+    """The infrastructure code to keep when *frame* ends the worker, else a sentinel.
+
+    A bare ``managed_worker_failed`` frame keeps *infrastructure* (often None). An owner-link
+    frame replaces it with that frame's code. Any other frame is not a worker failure.
+    """
+    if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+        return infrastructure
+    code = owner_link_failure_frame(frame)
+    if code is None:
+        return _NOT_A_WORKER_FAILURE
+    return code
+
+
 async def execute_managed(authority, ref, row, policy):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
@@ -753,11 +770,10 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
-            if (link_failure := owner_link_failure_frame(frame)) is not None:
-                # The worker lost its link to this owner (#2929): infrastructure, not the card's work.
-                infrastructure = link_failure
+            noted = _note_worker_failure(frame, infrastructure)
+            if noted is not _NOT_A_WORKER_FAILURE:
+                # A code means the worker lost its link to this owner (#2929): infrastructure.
+                infrastructure = noted
                 raise AuthorityRefusal('managed_worker_failed')
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:

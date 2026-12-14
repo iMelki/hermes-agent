@@ -246,8 +246,18 @@ def _record(old: Any, new: Any, surface: str, home: str) -> None:
         reset_hermes_home_override(token)
 
 
-def record_config_saved(old_raw: Any, new_config: Any) -> None:
-    """``save_config``'s hook, after the write and outside its lock. Never raises."""
+def record_config_saved(old_raw: Any, new_config: Any, profile_home: Any = None) -> None:
+    """``save_config``'s hook, after the write and outside its lock. Never raises.
+
+    ``profile_home`` is the profile directory whose ``config.yaml`` was just replaced. A known
+    write has to drop that profile's filesystem cache even when metrics recording is off (#2929).
+    """
+    if profile_home is not None:
+        try:
+            from hermes_cli.profile_file_events import notify_profile_files_changed
+            notify_profile_files_changed(profile_home)
+        except Exception:  # health: allow BLE001 -- announcing the write must not raise out of save_config
+            logger.debug("profile file change not announced", exc_info=True)
     if _process_surface is None or _hermes_write.get():
         return
     try:
