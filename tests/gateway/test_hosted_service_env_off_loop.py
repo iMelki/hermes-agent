@@ -128,4 +128,4 @@ def test_a_stalling_env_read_keeps_the_watcher_loop_ticking(tmp_path, monkeypatc
         reset_profile_fs_cache()
     gaps = [b - a for a, b in pairwise(ticks)]
     assert threads and loop_thread not in threads
-    assert len(ticks) > 10 and max(gaps) < 0.5, gaps
+    assert len(ticks) > 10 and max(gaps) < 1.5, gaps

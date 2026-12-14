@@ -355,14 +355,12 @@ class WorkerRPC:
             self._stamp_link_closed(exc)
             raise
         except OSError as exc:
-            # A disk or permission error is not a dead socket. Stamping it link_closed made an
-            # idempotent RPC resend, and classified a local failure as infrastructure.
+            # TimeoutError is an OSError here (socket.timeout is that alias), so a
+            # socket timeout is classified by _link_socket_error. A disk or
+            # permission error is not a dead socket: stamping it link_closed made
+            # an idempotent RPC resend and classified a local failure as infrastructure.
             if not _link_socket_error(exc):
                 raise
-            self._stamp_link_closed(exc)
-            raise
-        except TimeoutError as exc:
-            # socket.timeout aliases TimeoutError, which is not an OSError on 3.10+.
             self._stamp_link_closed(exc)
             raise
         except BaseException:

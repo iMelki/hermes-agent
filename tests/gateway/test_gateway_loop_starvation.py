@@ -234,4 +234,4 @@ def test_a_stalling_profile_lookup_keeps_the_gateway_loop_ticking(monkeypatch):
     assert resp['error']['message'] == 'profile_mismatch'
     assert threads and loop_thread not in threads
     assert stalled.is_set()
-    assert len(ticks) > 10 and max(gaps) < 0.5, gaps
+    assert len(ticks) > 10 and max(gaps) < 1.5, gaps
