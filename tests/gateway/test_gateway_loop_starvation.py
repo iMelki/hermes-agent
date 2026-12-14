@@ -10,9 +10,10 @@ the loop thread in a synchronous filesystem call (``Path.resolve``/``realpath``,
 """
 from __future__ import annotations
 
-import ast
 import asyncio
 import threading
+import time
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,8 +21,6 @@ import pytest
 
 from gateway import kanban_watchers as kw
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
-
-REPO = Path(__file__).resolve().parents[2]
 
 
 # --- dispatcher interval is wall time ------------------------------------------------------------------
@@ -190,44 +189,49 @@ def test_sibling_for_without_a_match_set_still_resolves_for_sync_callers(monkeyp
     assert calls
 
 
-# --- no coroutine in the gateway calls the blocking helpers inline -------------------------------------
+# --- a stalling profile lookup does not stop the loop ---------------------------------------------------
 
-_BLOCKING = {'profile_matches_home', 'owner_scope'}
-_ALLOWED = {
-    # async_owner_scope itself: its non-multiplex branch binds no profile files (owner_scope docstring).
-    ('gateway/session_authorities.py', 'async_owner_scope'),
-    # Startup / restore paths that run once per profile, not per request or per tick; tracked as residuals.
-    ('gateway/run_runtime.py', 'serve_profile_runtime'),
-    ('gateway/run_runtime.py', '_recover_profile_bot_mailbox'),
-    ('gateway/run_runtime.py', 'recover_gateway_native_sessions'),
-    ('gateway/run_runtime.py', 'recover_profile_native_sessions'),
-}
+def test_a_stalling_profile_lookup_keeps_the_gateway_loop_ticking(monkeypatch):
+    """Dispatch's profile match is a filesystem walk. While that walk is stuck the loop must
+    keep ticking, and the walk must not be the loop thread."""
+    from gateway.profile_fs_cache import reset_profile_fs_cache
+    stalled = threading.Event()
+    threads = []
 
+    def matches(name, home=None):
+        threads.append(threading.get_ident())
+        if not stalled.is_set():
+            stalled.set()
+            time.sleep(1.0)  # health: allow HX013 -- the filesystem stall under test
+        return False
+    from hermes_cli import profiles
+    monkeypatch.setattr(profiles, 'profile_matches_home', matches)
+    reset_profile_fs_cache()
+    conn = _connection('/h/stall-default', siblings=[SimpleNamespace(profile_id='/p/stall-work')])
 
-def _inline_blocking_calls():
-    found = []
-    for path in sorted((REPO / 'gateway').rglob('*.py')):
-        rel = path.relative_to(REPO).as_posix()
-        tree = ast.parse(path.read_text(encoding='utf-8'))
-        stack = []
+    async def main():
+        loop_thread = threading.get_ident()
+        ticks = []
 
-        class Visitor(ast.NodeVisitor):
-            def _scoped(self, node):
-                stack.append(node)
-                self.generic_visit(node)
-                stack.pop()
-            visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _scoped
-
-            def visit_Call(self, node):
-                func = node.func
-                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', None)
-                if name in _BLOCKING and stack and isinstance(stack[-1], ast.AsyncFunctionDef):
-                    if (rel, stack[-1].name) not in _ALLOWED:
-                        found.append(f'{rel}:{node.lineno} {stack[-1].name} -> {name}')
-                self.generic_visit(node)
-        Visitor().visit(tree)
-    return found
-
-
-def test_no_gateway_coroutine_resolves_profiles_or_reads_owner_scope_on_the_loop():
-    assert _inline_blocking_calls() == []
+        async def heartbeat():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.05)  # health: allow HX013 -- the loop heartbeat probe; its gaps are the measurement
+        beat = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.05)  # health: allow HX013 -- the ticker runs before the lookup starts
+        try:
+            resp = await conn.dispatch({'jsonrpc': '2.0', 'id': 7, 'method': 'session.list',
+                                        'params': {'profile': 'stall-nobody'}})
+        finally:
+            beat.cancel()
+        ticks.append(time.monotonic())
+        return loop_thread, resp, ticks
+    try:
+        loop_thread, resp, ticks = asyncio.run(main())
+    finally:
+        reset_profile_fs_cache()
+    gaps = [b - a for a, b in pairwise(ticks)]
+    assert resp['error']['message'] == 'profile_mismatch'
+    assert threads and loop_thread not in threads
+    assert stalled.is_set()
+    assert len(ticks) > 10 and max(gaps) < 0.5, gaps

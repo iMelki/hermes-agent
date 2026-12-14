@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from itertools import pairwise
 from types import SimpleNamespace
 
 
@@ -72,7 +74,58 @@ def test_preparing_a_service_reads_the_env_off_the_loop_and_never_logs_it(tmp_pa
     assert SENTINEL not in caplog.text and SENTINEL not in out.out and SENTINEL not in out.err
 
 
-def test_the_watcher_path_no_longer_uses_the_synchronous_owner_scope():
-    import inspect
-    source = inspect.getsource(hosted._ensure_hosted_service)
-    assert "with owner_scope(" not in source and "async with async_owner_scope(" in source
+def test_a_stalling_env_read_keeps_the_watcher_loop_ticking(tmp_path, monkeypatch):
+    """Preparing a hosted service reads the profile ``.env``. A stuck read must not stop the loop,
+    and the read must not be the loop thread."""
+    home = tmp_path / "profiles" / "coo"
+    home.mkdir(parents=True)
+    (home / ".env").write_text(f"OPENROUTER_API_KEY={SENTINEL}\n", encoding="utf-8")
+    from agent import secret_scope
+    from gateway.profile_fs_cache import reset_profile_fs_cache
+    real_load = secret_scope.load_env_file
+    threads = []
+
+    def stalling_load(path, *a, **k):
+        if str(path) == str(home / ".env"):
+            threads.append(threading.get_ident())
+            time.sleep(1.0)  # health: allow HX013 -- the filesystem stall under test
+        return real_load(path, *a, **k)
+    monkeypatch.setattr(secret_scope, "load_env_file", stalling_load)
+    monkeypatch.setattr("gateway.hosted_rooms_gateway_import.import_standalone_rooms", lambda *a, **k: False)
+    monkeypatch.setattr("persistence_assembly.store_location", lambda scope: "loc")
+    monkeypatch.setattr(hosted, "authority_persistence", lambda authority: SimpleNamespace(scope=None))
+
+    class Service:
+        _transport_installed = False
+
+        def __init__(self, authority, loop):
+            self.attest = None
+    monkeypatch.setattr(hosted, "CanonicalHostedRoomService", Service, raising=False)
+    monkeypatch.setattr("gateway.session_hosted_transport.install_hosted_transport",
+                        lambda server, authority, loop, attest: None)
+    authority = _authority(home)
+    reset_profile_fs_cache()
+
+    async def run():
+        loop_thread = threading.get_ident()
+        ticks = []
+
+        async def heartbeat():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.05)  # health: allow HX013 -- the loop heartbeat probe; its gaps are the measurement
+        beat = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.05)  # health: allow HX013 -- the ticker runs before the env read starts
+        try:
+            await hosted._ensure_hosted_service(SimpleNamespace(session_control_server=None), authority)
+        finally:
+            beat.cancel()
+        ticks.append(time.monotonic())
+        return loop_thread, ticks
+    try:
+        loop_thread, ticks = asyncio.run(run())
+    finally:
+        reset_profile_fs_cache()
+    gaps = [b - a for a, b in pairwise(ticks)]
+    assert threads and loop_thread not in threads
+    assert len(ticks) > 10 and max(gaps) < 0.5, gaps
