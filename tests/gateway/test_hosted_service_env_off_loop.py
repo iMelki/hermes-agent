@@ -88,7 +88,7 @@ def test_a_stalling_env_read_keeps_the_watcher_loop_ticking(tmp_path, monkeypatc
     def stalling_load(path, *a, **k):
         if str(path) == str(home / ".env"):
             threads.append(threading.get_ident())
-            time.sleep(1.0)  # health: allow HX013 -- the filesystem stall under test
+            time.sleep(3.0)  # health: allow HX013 -- the filesystem stall under test
         return real_load(path, *a, **k)
     monkeypatch.setattr(secret_scope, "load_env_file", stalling_load)
     monkeypatch.setattr("gateway.hosted_rooms_gateway_import.import_standalone_rooms", lambda *a, **k: False)
@@ -128,4 +128,4 @@ def test_a_stalling_env_read_keeps_the_watcher_loop_ticking(tmp_path, monkeypatc
         reset_profile_fs_cache()
     gaps = [b - a for a, b in pairwise(ticks)]
     assert threads and loop_thread not in threads
-    assert len(ticks) > 10 and max(gaps) < 1.5, gaps
+    assert len(ticks) > 10 and max(gaps) < 0.4, gaps

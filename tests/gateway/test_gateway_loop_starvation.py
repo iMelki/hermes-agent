@@ -194,7 +194,8 @@ def test_sibling_for_without_a_match_set_still_resolves_for_sync_callers(monkeyp
 def test_a_stalling_profile_lookup_keeps_the_gateway_loop_ticking(monkeypatch):
     """Dispatch's profile match is a filesystem walk. While that walk is stuck the loop must
     keep ticking, and the walk must not be the loop thread."""
-    from gateway.profile_fs_cache import reset_profile_fs_cache
+    import gateway.profile_fs_cache as pfc
+    from gateway.profile_fs_cache import ProfileFsCache, reset_profile_fs_cache
     stalled = threading.Event()
     threads = []
 
@@ -202,11 +203,14 @@ def test_a_stalling_profile_lookup_keeps_the_gateway_loop_ticking(monkeypatch):
         threads.append(threading.get_ident())
         if not stalled.is_set():
             stalled.set()
-            time.sleep(1.0)  # health: allow HX013 -- the filesystem stall under test
+            time.sleep(3.0)  # health: allow HX013 -- the filesystem stall under test
         return False
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, 'profile_matches_home', matches)
     reset_profile_fs_cache()
+    # The stall is longer than the default 2s sweep budget. A longer budget lets the
+    # lookup finish, so the gap below is measured across the whole stall.
+    pfc._CACHE = ProfileFsCache(ttl=30.0, timeout=15.0, load_settings=False)
     conn = _connection('/h/stall-default', siblings=[SimpleNamespace(profile_id='/p/stall-work')])
 
     async def main():
@@ -234,4 +238,4 @@ def test_a_stalling_profile_lookup_keeps_the_gateway_loop_ticking(monkeypatch):
     assert resp['error']['message'] == 'profile_mismatch'
     assert threads and loop_thread not in threads
     assert stalled.is_set()
-    assert len(ticks) > 10 and max(gaps) < 1.5, gaps
+    assert len(ticks) > 10 and max(gaps) < 0.4, gaps
