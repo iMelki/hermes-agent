@@ -239,10 +239,14 @@ def check_pause(conn, *, probe: Optional[Callable[[], bool]] = None, now: Option
     elif now - since < hold:
         return held
     key = _key(conn)
+    # The hold above is wall time (`since` is persisted). The probe rate is not: a step of the
+    # wall clock must not suppress the probe or fire it on every tick.
+    probed = time.monotonic()
     with _lock:
-        if now - _last_probe.get(key, 0.0) < _PROBE_INTERVAL_S:
+        last = _last_probe.get(key)
+        if last is not None and probed - last < _PROBE_INTERVAL_S:
             return held
-        _last_probe[key] = now
+        _last_probe[key] = probed
     try:
         healthy = bool((probe or owner_link_healthy)())
     except Exception:  # health: allow BLE001 -- a probe that raises is an unhealthy owner

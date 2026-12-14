@@ -270,8 +270,16 @@ def test_a_pause_that_cannot_be_cleared_stays_in_force(board, monkeypatch):
     assert board.tick().owner_link_paused == "owner_link:handshake_timeout"
 
 
+def _monotonic(monkeypatch, start=1_000.0):
+    """The probe interval follows this clock, not the wall time ``check_pause(..., now=)`` takes."""
+    state = {"now": start}
+    monkeypatch.setattr(pause.time, "monotonic", lambda: state["now"])
+    return state
+
+
 def test_recurring_pauses_back_off_and_are_capped(board, monkeypatch):
     t0 = 1_000_000.0
+    clock = _monotonic(monkeypatch)
     first = pause.enter_pause(board.conn, code="handshake_timeout", task_ids=["a"], now=t0)
     assert first["streak"] == 1 and first["min_seconds"] == 60
     assert pause.check_pause(board.conn, probe=lambda: True, now=t0 + 61) is None
@@ -279,6 +287,7 @@ def test_recurring_pauses_back_off_and_are_capped(board, monkeypatch):
     assert second["streak"] == 2 and second["min_seconds"] == 120
     assert pause.check_pause(board.conn, probe=lambda: True, now=t0 + 150) == "owner_link:handshake_timeout"
     assert [pause.pause_seconds(n) for n in (1, 2, 3, 6, 50)] == [60, 120, 240, 1800, 1800]
+    clock["now"] += pause._PROBE_INTERVAL_S
     assert pause.check_pause(board.conn, probe=lambda: True, now=t0 + 221) is None
     later = pause.enter_pause(board.conn, code="receipt_timeout", task_ids=["b"], now=t0 + 221 + 3601)
     assert later["streak"] == 1
@@ -543,8 +552,9 @@ def test_a_future_since_probes_instead_of_holding_forever(board, since):
     assert json.loads(board.pause_file().read_text())["state"] == "clear"
 
 
-def test_a_year_ahead_since_is_a_year_ahead_of_now(board):
+def test_a_year_ahead_since_is_a_year_ahead_of_now(board, monkeypatch):
     now = time.time()
+    clock = _monotonic(monkeypatch)
     _raw_record(board, now + 365 * 86400, 1)
     probes = []
     assert pause.check_pause(board.conn, probe=lambda: probes.append(1) or False, now=now) == "owner_link:handshake_timeout"
@@ -553,17 +563,38 @@ def test_a_year_ahead_since_is_a_year_ahead_of_now(board):
     assert held["since"] <= now  # normalised to now, so the minimum hold now counts down from here
     assert pause.check_pause(board.conn, probe=lambda: pytest.fail("probe inside the interval"), now=now + 1) \
         == "owner_link:handshake_timeout"
+    clock["now"] += pause._PROBE_INTERVAL_S
     assert pause.check_pause(board.conn, probe=lambda: True, now=now + 61) is None
 
 
-def test_a_far_future_since_never_holds_beyond_the_maximum(board):
+def test_a_far_future_since_never_holds_beyond_the_maximum(board, monkeypatch):
     now = time.time()
+    clock = _monotonic(monkeypatch)
     _raw_record(board, 1e308, 16)
     assert pause.pause_seconds(16) == pause._MAX_PAUSE_S == 1800.0
     # skewed: the probe runs at once; unhealthy keeps the hold, counted from now, and never above the maximum
     assert pause.check_pause(board.conn, probe=lambda: False, now=now) == "owner_link:handshake_timeout"
     assert pause.check_pause(board.conn, probe=lambda: pytest.fail("held"), now=now + 1799) == "owner_link:handshake_timeout"
+    clock["now"] += pause._PROBE_INTERVAL_S
     assert pause.check_pause(board.conn, probe=lambda: True, now=now + 1801) is None
+
+
+def test_the_probe_interval_ignores_a_wall_clock_jump(board, monkeypatch):
+    """``since`` is wall time. The probe rate is monotonic: a jump of the wall clock neither
+    floods probes nor holds them off."""
+    clock = _monotonic(monkeypatch)
+    pause.enter_pause(board.conn, code="handshake_timeout", task_ids=["a"], now=1_000_000.0)
+    probes = []
+    assert pause.check_pause(board.conn, probe=lambda: probes.append("a") or False, now=1_010_000.0) \
+        == "owner_link:handshake_timeout"
+    # An hour of wall time, one second of monotonic time: still inside the probe interval.
+    clock["now"] += 1.0
+    assert pause.check_pause(board.conn, probe=lambda: probes.append("b") or True, now=1_014_000.0) \
+        == "owner_link:handshake_timeout"
+    assert probes == ["a"]
+    clock["now"] += pause._PROBE_INTERVAL_S
+    assert pause.check_pause(board.conn, probe=lambda: probes.append("c") or True, now=1_014_000.0) is None
+    assert probes == ["a", "c"]
 
 
 def test_a_small_clock_skew_still_holds_the_minimum_pause(board):
