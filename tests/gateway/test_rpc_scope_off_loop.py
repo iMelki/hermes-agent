@@ -71,6 +71,33 @@ async def test_async_owner_scope_binds_what_owner_scope_binds_with_the_reads_off
 
 
 @pytest.mark.asyncio
+async def test_async_owner_scope_still_raises_on_a_terminal_policy_refusal(tmp_path):
+    """A refusal cached with the owner scope must stay a refusal after it is bound (#68559).
+
+    ``TerminalPolicyRefusal`` is a dict. Copying it with ``dict()`` made a plain mapping,
+    ``enforce_no_refusal`` stopped raising, and ``terminal_env`` fell open to the local backend.
+    """
+    from gateway.profile_fs_cache import reset_profile_fs_cache
+    from gateway.session_authorities import async_owner_scope
+    from tools.terminal_scope import (
+        TerminalPolicyRefusal, TerminalPolicyUnavailable, get_terminal_scope, terminal_env,
+    )
+
+    home = tmp_path / "profiles" / "unreadable"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("terminal: [\n", encoding="utf-8")
+    reset_profile_fs_cache()
+    try:
+        async with async_owner_scope(_authority(home)):
+            scope = get_terminal_scope()
+            assert isinstance(scope, TerminalPolicyRefusal)
+            with pytest.raises(TerminalPolicyUnavailable):
+                terminal_env("TERMINAL_ENV", "local")
+    finally:
+        reset_profile_fs_cache()
+
+
+@pytest.mark.asyncio
 async def test_async_owner_scope_keeps_owner_scope_for_unrouted_owners(tmp_path):
     """A single-profile gateway, a symbolic test owner and a vanished home bind exactly what
     ``owner_scope`` binds (nothing, or the launch scope), without a worker hop."""

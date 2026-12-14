@@ -324,8 +324,13 @@ async def async_owner_scope(authority):
     from gateway.run import _profile_runtime_scope
     secrets, terminal = prepared
     # Shared by every request within the TTL: each binds its own copies.
+    # A TerminalPolicyRefusal is a dict subclass. Copying it would make a plain
+    # dict, enforce_no_refusal would stop raising, and terminal_env would fall
+    # open to the local backend (#68559). Pass a refusal through unchanged.
     secrets = dict(secrets) if secrets is not None else None
-    terminal = dict(terminal) if isinstance(terminal, dict) else terminal
+    from tools.terminal_scope import TerminalPolicyRefusal
+    if isinstance(terminal, dict) and not isinstance(terminal, TerminalPolicyRefusal):
+        terminal = dict(terminal)
     with _profile_runtime_scope(home, secrets, prepared_terminal_scope=terminal):
         yield
 
