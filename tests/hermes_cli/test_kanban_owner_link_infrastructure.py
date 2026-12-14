@@ -49,6 +49,7 @@ def _fresh_pause_state(monkeypatch):
     pause = importlib.import_module("hermes_cli.kanban_owner_link_pause")
     monkeypatch.setattr(pause, "_memory", {})
     monkeypatch.setattr(pause, "_last_probe", {})
+    monkeypatch.setattr(pause, "_disk_failed", set())
 
 
 @pytest.fixture
@@ -240,6 +241,20 @@ def test_a_pause_file_that_cannot_be_read_holds_the_spawns(board, monkeypatch):
         return real(self)
     monkeypatch.setattr(Path, "read_bytes", denied)
     assert board.tick().owner_link_paused == "owner_link:unknown"
+
+
+def test_a_failed_replace_of_a_new_pause_does_not_read_as_unpaused(board, monkeypatch):
+    """The file still says clear when replace fails. The board must stay paused anyway."""
+    pause._write(board.conn, {"state": "clear", "since": 1.0, "code": "handshake_timeout",
+                              "streak": 1, "tasks": [], "cleared_at": 1.0})
+    assert json.loads(board.pause_file().read_text())["state"] == "clear"
+
+    def no_replace(src, dst):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(pause.os, "replace", no_replace)
+    pause.enter_pause(board.conn, code="handshake_timeout", task_ids=["a"], now=10_000.0)
+    assert json.loads(board.pause_file().read_text())["state"] == "clear"  # the replace did not land
+    assert pause.check_pause(board.conn, probe=lambda: True, now=10_000.0) == "owner_link:handshake_timeout"
 
 
 def test_a_pause_that_cannot_be_cleared_stays_in_force(board, monkeypatch):

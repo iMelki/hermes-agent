@@ -42,6 +42,7 @@ LINK_DEATH_LIMIT = 3  # no-strike owner-link deaths in a row one card may have (
 _lock = threading.Lock()
 _memory: dict[str, dict] = {}
 _last_probe: dict[str, float] = {}
+_disk_failed: set[str] = set()  # keys whose last replace did not reach the pause file
 
 
 def _db_file(conn) -> str:
@@ -63,24 +64,40 @@ def _key(conn) -> str:
     return _db_file(conn) or f"memory:{id(conn)}"
 
 
+def _fail_closed(memory: Optional[dict], record: Optional[dict] = None) -> dict:
+    """A pause we could not publish, or a clear we could not publish, stays paused."""
+    if memory and memory.get("state") == "paused":
+        return memory
+    if record and record.get("state") == "paused":
+        return record
+    return _unknown_record()
+
+
 def _read(conn) -> Optional[dict]:
-    """The board's pause record, None when there is none. Unreadable or malformed -> a pause."""
+    """The board's pause record, None when there is none. Unreadable or malformed -> a pause.
+
+    A replace that failed leaves the previous file in place. That file must not unpause a
+    board whose newer record did not reach disk.
+    """
     key = _key(conn)
     with _lock:
         memory = _memory.get(key)
+        disk_failed = key in _disk_failed
     path = _pause_path(conn)
     if path is None:
         return memory
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return memory
+        return _fail_closed(memory) if disk_failed else memory
     except OSError:
-        return {"state": "paused", "code": _UNKNOWN, "since": 0.0, "streak": 1, "tasks": []}
+        return _unknown_record()
     try:
         record = _validated(json.loads(raw))
     except (ValueError, TypeError, RecursionError):
         return _unknown_record()
+    if disk_failed:
+        return _fail_closed(memory, record)
     return record
 
 
@@ -133,12 +150,18 @@ def _write(conn, record: dict) -> None:
         tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
-        # The in-memory record still pauses this process; the next write retries the file.
-        logger.error("kanban owner-link pause: could not write %s; pause held in memory only", path)
+        # Fail closed: the file still says whatever it said before, which may be "clear".
+        # Remember the miss so _read does not treat that file as the pause.
+        with _lock:
+            _disk_failed.add(key)
+        logger.error("kanban owner-link pause: could not write %s; pause held, file not updated", path)
         try:
             tmp.unlink()
         except OSError:
             pass
+        return
+    with _lock:
+        _disk_failed.discard(key)
 
 
 def pause_seconds(streak) -> float:
