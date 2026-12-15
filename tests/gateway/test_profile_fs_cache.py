@@ -391,18 +391,22 @@ def test_a_slow_owner_scope_keeps_the_loop_serving(tmp_path, monkeypatch):
 
     async def main():
         ticks = []
+        start = time.monotonic()
 
         async def heartbeat():
             while True:
-                ticks.append(time.monotonic())
-                if len(ticks) > 10:
+                now = time.monotonic()
+                ticks.append(now)
+                # Hold the scope for a real 1.5s sweep, and long enough to see the loop tick.
+                if len(ticks) > 10 and now - start >= 1.5:
                     release.set()
                 await asyncio.sleep(0)
         beat = asyncio.create_task(heartbeat())
         async with sa.async_owner_scope(authority):
             pass
         beat.cancel()
-        return ticks
-    ticks = asyncio.run(main())
+        return ticks, start
+    ticks, start = asyncio.run(main())
     gaps = [b - a for a, b in itertools.pairwise(ticks)]
     assert len(ticks) > 10 and max(gaps) < 0.5  # the loop kept ticking through the 1.5 s sweep
+    assert ticks[-1] - start >= 1.5
