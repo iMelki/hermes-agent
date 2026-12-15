@@ -46,6 +46,11 @@ class _Claim:
         return time.monotonic() - self.answered
 
 
+# The structured mark an owner-silent failure carries (an attribute, never the message text): ``_submit``
+# exits ``KANBAN_OWNER_LINK_EXIT_CODE`` for it and the dispatcher books it as infrastructure (#2929).
+OWNER_SILENT = 'owner_silent'
+
+
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
@@ -85,7 +90,9 @@ async def run(params, board_db):
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
-                raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
+                silent = GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}')
+                silent.owner_link_code = OWNER_SILENT
+                raise silent from exc
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
@@ -168,6 +175,9 @@ def _submit():
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
+        if getattr(exc, 'owner_link_code', None) == OWNER_SILENT:
+            from hermes_cli.kanban_db import KANBAN_OWNER_LINK_EXIT_CODE
+            return KANBAN_OWNER_LINK_EXIT_CODE
         return 1
 
 

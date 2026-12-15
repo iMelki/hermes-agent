@@ -353,13 +353,27 @@ _ENV_FILE_CACHE_LOCK = threading.Lock()
 _ENV_FILE_CACHE_MAX = 64  # one entry per profile home in practice
 
 
+def _drop_env_file_memo(env_path: Path) -> None:
+    """Drop one path from the memo. A read, not a write: does not notify profile caches."""
+    with _ENV_FILE_CACHE_LOCK:
+        _ENV_FILE_CACHE.pop(str(env_path), None)
+
+
 def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
-    """Drop one path from the ``load_env_file()`` memo, or all of them."""
+    """Drop one path from the ``load_env_file()`` memo, or all of them.
+
+    Notifies profile-file listeners. Callers are writers (and the explicit
+    invalidation knob). A read of a missing file must not come through here:
+    that would drop the gateway's profile sweep cache on every such read.
+    """
     with _ENV_FILE_CACHE_LOCK:
         if env_path is None:
             _ENV_FILE_CACHE.clear()
         else:
             _ENV_FILE_CACHE.pop(str(env_path), None)
+    # A known .env write: the gateway's per-profile sweep cache drops that home too (#2929).
+    from hermes_cli.profile_file_events import notify_profile_files_changed
+    notify_profile_files_changed(None if env_path is None else Path(env_path).parent)
 
 
 def _decode_env_bytes(raw: bytes) -> str:
@@ -414,8 +428,10 @@ def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[
         with open(env_path, "rb") as handle:
             raw = handle.read()
     except OSError:
-        # Gone or unreadable: drop any entry so a stale map cannot outlive the file.
-        invalidate_env_file_cache(env_path)
+        # Gone or unreadable: drop a memo so a stale map cannot outlive the file.
+        # Do not notify. A missing .env is not a write, and notifying on every
+        # read of an absent file drops the profile sweep cache forever.
+        _drop_env_file_memo(env_path)
         return {}
 
     with _ENV_FILE_CACHE_LOCK:

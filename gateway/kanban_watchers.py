@@ -50,12 +50,19 @@ class GatewayKanbanWatchersMixin:
         _release_singleton_lock(handle)
 
     async def _sleep_between_ticks(self, interval: float) -> None:
-        """Sleep *interval* (floored to 1s) in 1s slices so stop() never waits a full interval."""
+        """Sleep *interval* (floored to 1s) of WALL time, in slices of at most 1s so stop() never
+        waits a full interval.
+
+        The deadline is on the monotonic clock: counting slices as 1s each stretched a 60s
+        interval to ~10 minutes whenever the loop was starved and each slice woke ~10s late
+        (#2929: dispatcher tick gaps of 218-816s at dispatch_interval_seconds 60)."""
         interval = max(interval, 1.0)
-        slept = 0.0
-        while slept < interval and self._running:
-            await asyncio.sleep(min(1.0, interval - slept))
-            slept += 1.0
+        deadline = time.monotonic() + interval
+        while self._running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(1.0, remaining))
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.

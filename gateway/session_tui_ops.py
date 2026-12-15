@@ -193,8 +193,8 @@ async def pause_delegation(connection, ref, params):
         if profile is not None and not isinstance(profile, str):
             raise AuthorityRefusal('invalid_params')
         if profile:
-            from hermes_cli.profiles import profile_matches_home
-            if not profile_matches_home(profile, Path(connection.authority.profile_id)):
+            from gateway.loop_offload import profile_matches_home_off_loop
+            if not await profile_matches_home_off_loop(profile, Path(connection.authority.profile_id)):
                 raise AuthorityRefusal('profile_mismatch')
     from tools.delegate_tool_registry import set_spawn_paused
     return {'paused': set_spawn_paused(paused)}

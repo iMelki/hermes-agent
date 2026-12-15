@@ -19,7 +19,8 @@ async def readiness(authority, actor, params, *, runtime):
         from fastapi import HTTPException
         from hermes_cli.web_server_profiles import _resolve_profile_dir
         try:
-            home = _resolve_profile_dir(params['profile']).resolve()
+            # Resolving stats each path component: in a worker thread, never on the loop (#2929).
+            home = await asyncio.to_thread(lambda: _resolve_profile_dir(params['profile']).resolve())
         except HTTPException:
             raise AuthorityRefusal('profile_mismatch') from None
         if home != Path(authority.profile_id):

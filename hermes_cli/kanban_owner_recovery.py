@@ -215,6 +215,15 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+def owner_link_infrastructure_code(lost) -> str | None:
+    """The owner-link failure code of a ``worker_lost`` payload the owner booked as infrastructure."""
+    from agent.runtime_session_store import OWNER_LINK_CODES
+    if not isinstance(lost, dict) or lost.get("failure_class") != "infrastructure":
+        return None
+    code = lost.get("failure_code")
+    return code if isinstance(code, str) and code in OWNER_LINK_CODES else None
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 
@@ -230,6 +239,12 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.event_payload["attempt_note"] = note
     if lost:
         dead.event_payload["worker_lost"] = lost
+        code = owner_link_infrastructure_code(lost)
+        if code is not None:
+            # The owner says the worker died on its link (#2929): infrastructure, never the card's strike.
+            dead.infrastructure = code
+            dead.event_payload["failure_class"] = "infrastructure"
+            dead.event_payload["failure_code"] = code
         if dead.protocol_violation:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False

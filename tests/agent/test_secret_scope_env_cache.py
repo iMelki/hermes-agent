@@ -79,6 +79,26 @@ def test_edits_and_deletion_are_seen(tmp_path, monkeypatch):
     assert len(calls) == 3
 
 
+def test_a_missing_env_does_not_invalidate_profile_caches(tmp_path, monkeypatch):
+    """A profile with no ``.env`` is read on every sweep. That read must not look like a write."""
+    from hermes_cli import profile_file_events
+    seen = []
+    monkeypatch.setattr(profile_file_events, "_LISTENERS", [seen.append])
+    env = tmp_path / ".env"
+    assert ss.load_env_file(env) == {}
+    assert ss.load_env_file(env) == {}
+    assert seen == []
+
+    env.write_bytes(b"KEY=aaa\n")
+    assert ss.load_env_file(env) == {"KEY": "aaa"}
+    env.unlink()
+    assert ss.load_env_file(env) == {}
+    assert seen == []  # deletion observed by the memo, not broadcast as a write
+
+    ss.invalidate_env_file_cache(env)  # what a real .env writer calls
+    assert seen == [env.parent]
+
+
 def test_same_size_rewrite_inside_one_timestamp_tick_is_seen(tmp_path, monkeypatch):
     """On a kernel stamping mtime/ctime from the coarse (jiffy) clock, an in-place same-size rewrite
     in the same tick leaves (mtime, size, inode, ctime) unchanged. Simulate that clock: every stat

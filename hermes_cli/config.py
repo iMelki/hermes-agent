@@ -2304,7 +2304,7 @@ def save_config(
         _RAW_CONFIG_CACHE.pop(str(config_path), None)
         _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
     from hermes_cli.observability.shared_metrics_disabled import record_config_saved
-    record_config_saved(_raw_for_paths, current_normalized)
+    record_config_saved(_raw_for_paths, current_normalized, config_path.parent)
 
 
 def load_env() -> dict[str, str]:

@@ -410,6 +410,9 @@ def execute(frame, channel):
     push_state(scope=Scope(LOCAL_TENANT, frame['home'], LOCAL_OWNER).for_turn(
         scope['session_id'], scope['execution_id'], Fence(scope['epoch'], scope['generation'])))
     rpc = WorkerRPC(frame['home'])
+    # The effective owner-link budgets (#2929), in this worker's own log (managed-worker.log).
+    logger.info('owner link budgets: handshake_timeout=%ss rpc_timeout=%ss',
+                getattr(rpc, 'handshake_timeout', None), getattr(rpc, 'rpc_timeout', None))
     adopted = rpc('worker.adopt', **{k: v for k, v in scope.items() if k != 'epoch'})
     if adopted['owner_epoch'] != scope['epoch']:
         raise RuntimeError('stale_epoch')
@@ -541,20 +544,53 @@ def main():
     # assignment secret) before it reaches disk; this process never opens a profile log itself.
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler(sys.stderr))
+    logger.setLevel(logging.INFO)  # this logger's own lines only (startup budgets, the failure)
     logger.propagate = False
     try:
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        with contextlib.suppress(OSError, ValueError):  # the owner may already be gone
+            channel.send('error', **failure_frame(exc))
         return 1
     finally:
         channel.stream.close()
     return 0
 
 
+def failure_frame(exc):
+    """The error frame's payload: the generic reason, plus a structured class and code when the
+    turn died on the owner link (handshake, receipt, owner not ready, link closed). The owner
+    books that as infrastructure (no strike on the card); it is the exception's type and code,
+    never its message text."""
+    from agent.runtime_session_store import owner_link_failure
+    link = owner_link_failure(exc)
+    if link is None:
+        return {'reason': 'managed_worker_failed'}
+    return {'reason': 'managed_worker_failed', 'failure_class': link.failure_class, 'code': link.code}
+
+
+def exit_cleanly(code):
+    """End the worker without interpreter finalization (#2929).
+
+    Daemon threads (the control reader blocked in ``sys.stdin.buffer.readline``, the RPC reader)
+    can hold a buffered stream's lock at shutdown; ``Py_FinalizeEx`` then aborts the process with
+    ``Fatal Python error: _enter_buffered_busy`` (a Windows access violation, a lost exit code).
+    The atexit handlers (tool, kernel and browser cleanup) still run, logging is flushed, then the
+    process ends with ``code`` via ``os._exit``."""
+    import atexit
+    with contextlib.suppress(Exception):  # health: allow BLE001 -- every exit path must still end
+        atexit._run_exitfuncs()
+    with contextlib.suppress(Exception):  # health: allow BLE001 -- best-effort flush before _exit
+        logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a closed stream needs no flush
+            stream.flush()
+    os._exit(code)
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    exit_cleanly(main())
