@@ -108,6 +108,42 @@ def test_installed_desktop_app_can_be_read_but_never_changed(tmp_path, monkeypat
     assert plist.read_text(encoding="utf-8") == "unchanged"
 
 
+def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_path, monkeypatch):
+    """A broad single-process run swapped a fixture ZIP into the real checkout (agent-settings#3005)."""
+    from tests import conftest
+    from tests.home_io_guard import checkout_and_siblings
+
+    checkout, neighbour, temp = (tmp_path / "repos" / name for name in ("hermes-agent", "worktree", "tmp"))
+    for tree in (checkout, neighbour, temp):
+        (tree / "tools").mkdir(parents=True)
+        (tree / "tools" / "code.py").write_text("unchanged", encoding="utf-8")
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    protected = checkout_and_siblings(checkout, str(temp))
+    # A checkout directly in the temp dir has unrelated temp files for neighbours, not clones.
+    assert len(checkout_and_siblings(checkout, str(checkout.parent))) == 1
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", protected)
+    for tree in (checkout, neighbour):
+        code = tree / "tools" / "code.py"
+        for change in (code.unlink, lambda: code.write_text("clobbered", encoding="utf-8"),
+                       lambda: shutil.rmtree(tree), lambda: (tree / "tools").rename(tmp_path / "aside"),
+                       lambda: staged.replace(tree / "new-entry"), (tree / "new").mkdir,
+                       lambda: os.makedirs(tree / "deep" / "child")):
+            with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+                change()
+        (tree / "tools").mkdir(exist_ok=True)
+        assert [p.name for p in tree.rglob("*")] == ["tools", "code.py"]
+        assert code.read_text(encoding="utf-8") == "unchanged"
+    shutil.rmtree(temp)
+    try:  # Windows without Developer Mode cannot create symlinks
+        (tmp_path / "link").symlink_to(checkout, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (tmp_path / "link" / "tools" / "code.py").unlink()
+    (tmp_path / "link").unlink()  # removing the test's own link leaves the checkout alone
+
+
 def test_unprotected_paths_and_open_descriptors_still_work(protected_home, tmp_path):
     target = tmp_path / "allowed" / "file.txt"
     target.parent.mkdir()

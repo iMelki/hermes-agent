@@ -1663,6 +1663,10 @@ _REAL_INSTALLED_GUI_APPS = sorted({
     os.path.normcase(form) for app in packaged_gui_app_paths() if os.path.lexists(app)
     for form in (os.path.abspath(app), os.path.realpath(app))})
 
+from tests.home_io_guard import checkout_and_siblings
+
+_REAL_CHECKOUTS = checkout_and_siblings(PROJECT_ROOT, tempfile.gettempdir())
+
 
 @pytest.fixture(autouse=True)
 def _forbid_real_user_path_writes(monkeypatch):
@@ -1693,7 +1697,8 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
         return
     from tests.home_io_guard import HomeIOGuard
 
-    HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
+    HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS,
+                lambda: _REAL_CHECKOUTS).install(monkeypatch)
 
 
 @pytest.fixture

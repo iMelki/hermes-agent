@@ -61,6 +61,11 @@ just test tests/agent/test_foo.py -k test_x             # same runner; refuses t
   ```
   Tests that `patch.object(Path, "home", ...)` must ALSO set `HERMES_HOME` — code reads the
   env var, not `Path.home()/.hermes`.
+- **Tests must not change the checkout or a clone beside it.** The same guard
+  (`tests/home_io_guard.py`) fails a test whose Python file calls write, rename or delete there.
+  Work under `tmp_path`. Never evict `hermes_cli.*` from `sys.modules` without restoring it: later
+  tests then patch a stale `hermes_cli.main.PROJECT_ROOT` while the updater reads the real one.
+  Child processes are outside the guard.
 - **Tests never reach the network.** `tests/conftest.py` refuses every lookup of a host off this
   machine for the whole pytest process (address literals and loopback pass). Serve what a test
   needs from a fixture: a server on `127.0.0.1`, a stubbed transport, a seeded cache (models.dev,
