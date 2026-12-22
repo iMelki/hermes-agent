@@ -75,12 +75,11 @@ sys.exit(0)
             f"stderr: {result.stderr}"
         )
 
-    def test_update_check_no_cryptography(self) -> None:
+    def test_update_check_no_cryptography(self, tmp_path) -> None:
         """Running hermes update --check should NOT load cryptography._rust."""
-        # Write a small script in the repo root so hermes_cli is importable,
-        # and use a filename that doesn't trigger the live-system guard.
+        # A script file, not -c: its name must not trigger the live-system guard.
         repo_root = Path(__file__).parent.parent.parent
-        script = repo_root / "_test_lazy_secrets_check.py"
+        script = tmp_path / "lazy_secrets_check.py"
         script.write_text(
             """
 import sys
@@ -94,21 +93,19 @@ assert 'cryptography.hazmat.bindings._rust' not in sys.modules, \\
 
 print('PASS: update check path is clean of cryptography')
 sys.exit(0)
-"""
+""",
+            encoding="utf-8",
         )
-        try:
-            result = subprocess.run(
-                [sys.executable, script.name],
-                capture_output=True,
-                text=True,
-                cwd=str(repo_root),
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-                check=False,
-            )
-            assert result.returncode == 0, (
-                f"cryptography._rust loaded during update check:\n"
-                f"stdout: {result.stdout}\n"
-                f"stderr: {result.stderr}"
-            )
-        finally:
-            script.unlink()  # Clean up
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            cwd=str(repo_root),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(repo_root)},
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"cryptography._rust loaded during update check:\n"
+            f"stdout: {result.stdout}\n"
+            f"stderr: {result.stderr}"
+        )

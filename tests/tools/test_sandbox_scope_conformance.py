@@ -381,7 +381,7 @@ def test_media_is_never_read_on_host_with_a_host_backend_configured(provider, mo
     assert not touched, f"media resolution touched the host: {touched}"
 
 
-def test_local_scopes_build_byte_identical_environments(monkeypatch):
+def test_local_scopes_build_byte_identical_environments(monkeypatch, tmp_path):
     """Unscoped and with the local scope bound, the subprocess environment map and the built-in
     backends' constructor arguments are byte-identical to the same calls with the hosted-scope
     machinery switched off entirely, and the environment is the backend's own object (no guard)."""
@@ -408,7 +408,8 @@ def test_local_scopes_build_byte_identical_environments(monkeypatch):
         return repr((maps, built)).encode()
 
     real_hosted_scope = sandbox_scope.hosted_scope
-    for scope in (None, Scope("local", "default", Principal("local"))):
+    # A local scope's agent is its home directory, so a bare name would land in the working directory.
+    for scope in (None, Scope("local", str(tmp_path), Principal("local"))):
         with bind_state(scope) if scope else nullcontext():
             with_machinery = build()
             monkeypatch.setattr(sandbox_scope, "hosted_scope", lambda: None)
