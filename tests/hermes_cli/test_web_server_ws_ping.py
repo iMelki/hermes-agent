@@ -7,6 +7,7 @@ Config + Server + asyncio.run to capture kwargs without starting an event loop.
 import asyncio
 import contextlib
 import sys
+import types
 
 import pytest
 import uvicorn
@@ -77,6 +78,8 @@ def test_start_server_applies_process_local_ssh_bootstrap_state(monkeypatch, tmp
     monkeypatch.setattr("hermes_cli.web_server_owner_exit.start_owner_watchdog",
                         lambda server, **kw: owner_watchdogs.append(kw))
     lock_path = tmp_path / "backend.lock.json"
+    # The owner nonce drops a marker file into site-packages; keep it out of the checkout's .venv.
+    monkeypatch.setattr(web_server, "sysconfig", types.SimpleNamespace(get_paths=lambda: {"purelib": str(tmp_path)}))
 
     def serve(**extra):
         web_server.start_server(
