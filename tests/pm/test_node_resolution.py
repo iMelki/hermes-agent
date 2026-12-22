@@ -221,7 +221,7 @@ def npm_consumers(npm_probe, tmp_path, monkeypatch):
     from gateway.config import PlatformConfig
     from hermes_cli.main_platform_setup import _whatsapp_install_bridge
     from hermes_cli.web_routers.messaging import _ensure_whatsapp_bridge_dependencies
-    from plugins.platforms.photon import adapter as photon, cli
+    from plugins.platforms.photon import adapter as photon, cli, sidecar_paths
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
     home, _node, _binary, _publish = npm_probe
@@ -229,8 +229,7 @@ def npm_consumers(npm_probe, tmp_path, monkeypatch):
     bridge.mkdir()
     (bridge / "package.json").write_text('{"name":"test-bridge"}', encoding="utf-8")
     adapter = WhatsAppAdapter(PlatformConfig(extra={"bridge_script": str(bridge / "bridge.js")}))
-    monkeypatch.setattr(photon, "_sidecar_dir", lambda: bridge)
-    monkeypatch.setattr(cli, "_sidecar_dir", lambda: bridge)
+    monkeypatch.setattr(sidecar_paths, "_SIDECAR_DIR", bridge)  # also places the npm error log
     return {
         "lsp": (lambda: _install_npm("test-pkg", "test-server"), home / "lsp"),
         "whatsapp": (lambda: adapter._ensure_bridge_deps(bridge), bridge),
