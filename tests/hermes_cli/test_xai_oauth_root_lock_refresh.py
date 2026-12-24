@@ -101,7 +101,7 @@ class _FakeTokenServer:
                         outer.current_refresh = f"fake-refresh-{gen}"
                 # Widen the race window: a second seat that did not wait for
                 # the lock would POST the same refresh token during this sleep.
-                time.sleep(outer.delay)
+                time.sleep(outer.delay)  # health: allow HX013 -- simulated slow token endpoint: the delay is the behaviour under test
                 if ok:
                     body = json.dumps({
                         "access_token": _jwt(int(time.time()) + 3 * 3600) + f".gen{gen}",
@@ -187,7 +187,7 @@ def test_concurrent_seat_processes_post_exactly_once(tmp_path, seats):
                     env=_child_env(tmp_path),
                 )
             )
-        time.sleep(1.5)  # let every child import and park on the go-file
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         results = []
         for p in procs:

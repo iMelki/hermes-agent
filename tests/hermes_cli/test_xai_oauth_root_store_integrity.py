@@ -151,7 +151,7 @@ class _FakeTokenServer:
                         gen = outer.generation
                         outer.current_refresh = f"fake-refresh-{gen}"
                 outer.post_started.set()
-                time.sleep(outer.delay)
+                time.sleep(outer.delay)  # health: allow HX013 -- simulated slow token endpoint: the delay is the behaviour under test
                 if ok:
                     body = json.dumps({
                         "access_token": _jwt(int(time.time()) + 3 * 3600) + f".gen{gen}",
@@ -240,7 +240,7 @@ def _result(proc) -> dict:
 
 
 def test_pool_only_root_grant_is_reported_root_sourced(seat):
-    profile_path, root_path = seat
+    _profile_path, root_path = seat
     _write_store(root_path, _pool_only_store("pool-access", "pool-refresh-0"))
     data, from_root, locations = auth._read_xai_oauth_tokens_with_origin()
     assert data["tokens"]["refresh_token"] == "pool-refresh-0"
@@ -296,7 +296,7 @@ def test_pool_only_root_grant_concurrent_seats_post_exactly_once(tmp_path, seats
                 f"{{'token_endpoint': {server.url!r}}}"
             )
             procs.append(_spawn_seat(tmp_path, profile_path, root_path, go, extra=extra))
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         results = [_result(p) for p in procs]
     assert all(r["ok"] for r in results), f"{results}; posts={server.posts}"
@@ -323,7 +323,7 @@ def test_default_lock_wait_outlasts_refresh_post(monkeypatch, post_timeout):
 
 
 def test_discovery_runs_before_root_lock(seat, monkeypatch):
-    profile_path, root_path = seat
+    _profile_path, root_path = seat
     store = _xai_store(_expired(), "root-refresh-0")
     store["providers"]["xai-oauth"]["discovery"] = {}
     _write_store(root_path, store)
@@ -384,7 +384,7 @@ def test_root_mode_default_waiter_survives_slow_refresh_post(tmp_path):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=_child_env(tmp_path, **env),
         )
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         assert server.post_started.wait(30), "seat never POSTed"
         started.write_text("x", encoding="utf-8")
@@ -447,7 +447,7 @@ def test_root_write_failure_after_post_keeps_grant_and_fails(seat, monkeypatch, 
 
 
 def test_failure_message_and_logs_carry_no_token_values(seat, monkeypatch, caplog):
-    profile_path, root_path = seat
+    _profile_path, root_path = seat
     _write_store(root_path, _xai_store(_expired(), "root-refresh-SECRET0"))
     monkeypatch.setattr(
         auth, "refresh_xai_oauth_pure", _fake_pure([], "rot-access-SECRET", "rot-refresh-SECRET")
@@ -481,7 +481,7 @@ def test_next_run_applies_recovery_before_any_post(seat, monkeypatch):
 
 
 def test_unapplied_recovery_blocks_new_post(seat, monkeypatch):
-    profile_path, root_path = seat
+    _profile_path, root_path = seat
     _write_store(root_path, _xai_store(_expired(), "root-refresh-0"))
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", _fake_pure([], "rot-access", "rot-refresh"))
     _fail_root_writes(monkeypatch, root_path, "raise")
@@ -495,7 +495,7 @@ def test_unapplied_recovery_blocks_new_post(seat, monkeypatch):
 
 
 def test_stale_recovery_is_kept_aside_when_root_has_other_grant(seat, monkeypatch):
-    profile_path, root_path = seat
+    _profile_path, root_path = seat
     _write_store(root_path, _xai_store(_expired(), "root-refresh-0"))
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", _fake_pure([], "rot-access", "rot-refresh"))
     real_save = auth._save_auth_store_unlocked
@@ -516,7 +516,7 @@ def test_stale_recovery_is_kept_aside_when_root_has_other_grant(seat, monkeypatc
 
 
 def test_profile_own_grant_write_failure_keeps_recovery(seat, monkeypatch):
-    profile_path, root_path = seat
+    profile_path, _root_path = seat
     _write_store(profile_path, _xai_store(_expired(), "own-refresh-0"))
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", _fake_pure([], "own-access-1", "own-refresh-1"))
     real = auth._save_auth_store_unlocked
@@ -749,7 +749,7 @@ def test_concurrent_non_refresh_writer_is_serialised_with_refresh(tmp_path, call
                 started=str(started), call=call)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_child_env(tmp_path),
         )
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         assert server.post_started.wait(30)
         started.write_text("x", encoding="utf-8")

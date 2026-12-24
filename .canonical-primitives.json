@@ -5,12 +5,12 @@
     {
       "id": "email-reply-preview",
       "owners": [
-        "skills/productivity/google-workspace/scripts/_email_reply_preview.py",
-        "skills/productivity/google-workspace/scripts/reply_to_preview.provenance.json"
+        "optional-skills/productivity/google-workspace/scripts/_email_reply_preview.py",
+        "optional-skills/productivity/google-workspace/scripts/reply_to_preview.provenance.json"
       ],
       "guard": "scripts/check_reply_to_primitive_conformance.py",
       "consumers": [
-        "skills/productivity/google-workspace/scripts/google_api.py",
+        "optional-skills/productivity/google-workspace/scripts/google_api.py",
         "tests/skills/test_google_workspace_api.py",
         "tests/skills/test_reply_to_primitive_conformance.py"
       ],

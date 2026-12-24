@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     if result_path.exists():
         parser.error("--result-file already exists; proof results are create-once")
 
-    prompt = input_path.read_text(encoding="utf-8")
+    prompt = input_path.read_text(encoding="utf-8-sig")
     started = time.monotonic()
     response, result = _run_agent(
         prompt,

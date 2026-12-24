@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import {
   Activity,
   Brain,
   Check,
   Clock,
   Copy,
-  Cpu,
   Database,
   Download,
   Globe,
-  HardDrive,
   KeyRound,
   Link2,
   Play,
@@ -43,8 +41,21 @@ import { ConfirmDialog } from "@nous-research/ui/ui/components/confirm-dialog";
 import { useModalBehavior } from "@/hooks/useModalBehavior";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { HermesConsoleModal } from "@/components/HermesConsoleModal";
+import { BackendMigrationCard } from "@/components/BackendMigrationCard";
+import { MultiplexMigrateOffer } from "@/components/MultiplexMigrateOffer";
 import { cn, themedBody } from "@/lib/utils";
+import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import {
+  gatewayStateNeedsLogs,
+  gatewayStateDescription,
+  gatewayActionFailedMessage,
+  servedProfileRefusal,
+  sharedGatewayProfiles,
+  sharedGatewayRestartDescription,
+  sharedGatewayRestartedMessage,
+} from "@/lib/shared-gateway";
 import type {
   StatusResponse,
   MemoryStatus,
@@ -57,8 +68,9 @@ import type {
   CuratorStatus,
   PortalStatus,
   DebugShareResponse,
+  GatewayMigratePlan,
 } from "@/lib/api";
-import { SystemUnavailableNotice } from "@/components/SystemUnavailableNotice";
+import { HostStatsGrid, SystemLoadState } from "./systemHostStats";
 import {
   SYSTEM_LOAD_TIMEOUT_MS,
   UPDATE_CHECK_TIMEOUT_MS,
@@ -73,14 +85,27 @@ import {
   backupFileName,
   backupImportLabel,
   formatBytes,
-  formatDuration,
 } from "./systemPageShared";
+import { apiErrorFromResponse, errorMessage } from "@/lib/api-error";
 
 /**
  * Live action-log viewer for the spawn-based admin actions (doctor, audit,
  * backup, import, skills update, checkpoints prune, gateway start/stop).
  * Polls /api/actions/<name>/status until the process exits.
  */
+/** Badge for an available update; a rollback names the release it returns to. */
+function updateBadge(info: UpdateCheckResponse): string {
+  if (info.rollback_to) return `newer than v${info.rollback_to}`;
+  return info.behind && info.behind > 0 ? `${info.behind} behind` : "update available";
+}
+
+function updateToast(info: UpdateCheckResponse): string {
+  if (info.rollback_to && info.message) return info.message;
+  return info.behind && info.behind > 0
+    ? `Update available — ${info.behind} commit${info.behind === 1 ? "" : "s"} behind`
+    : "Update available";
+}
+
 function ActionLogViewer({
   action,
   onClose,
@@ -149,6 +174,51 @@ function ActionLogViewer({
   );
 }
 
+/** "Send to Nous" + the consent dialog: the backend refuses an unconfirmed upload, so nothing
+ *  leaves the machine until the user confirms what goes privately to the Nous team. */
+interface DebugShareButtonProps {
+  sharing: boolean;
+  onConfirm: () => void;
+}
+
+function DebugShareButton({
+  sharing,
+  onConfirm,
+}: DebugShareButtonProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button
+        size="sm"
+        disabled={sharing}
+        prefix={
+          sharing ? (
+            <Spinner className="h-3.5 w-3.5" />
+          ) : (
+            <Share2 className="h-3.5 w-3.5" />
+          )
+        }
+        onClick={() => setOpen(true)}
+      >
+        {sharing ? "Sending…" : "Send to Nous"}
+      </Button>
+      <ConfirmDialog
+        open={open}
+        title="Send debug report privately to the Nous team?"
+        description="Uploads a debug bundle to Nous-internal storage, not a public paste. It includes system info (OS, Python and Hermes versions, provider, which API keys are configured, never the keys themselves) and the full agent, gateway and desktop logs (up to 512 KB each, plus update logs when present), which likely contain conversation content, tool outputs and file paths. Secrets are redacted before upload. Only Nous staff and allowlisted Discord moderators can view it, and it auto-deletes after 14 days."
+        destructive
+        confirmLabel="Send to Nous"
+        cancelLabel="Cancel"
+        onCancel={() => setOpen(false)}
+        onConfirm={() => {
+          setOpen(false);
+          onConfirm();
+        }}
+      />
+    </>
+  );
+}
+
 export default function SystemPage() {
   const { toast, showToast } = useToast();
 
@@ -167,6 +237,7 @@ export default function SystemPage() {
 
   const [activeAction, setActiveAction] = useState<string | null>(null);
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [migratePlan, setMigratePlan] = useState<GatewayMigratePlan | null>(null);
 
   // Add-credential form.
   const [credProvider, setCredProvider] = useState("openrouter");
@@ -214,8 +285,6 @@ export default function SystemPage() {
   const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
 
   const loadAll = useCallback(() => {
-    setLoading(true);
-    setLoadFailures([]);
     // fetchJSON can hang on loopback 401 (reload path). Apply each payload as
     // it settles so /system can show status/ops instead of a blank spinner.
     // Update-check can take >5s (server git fetch/ls-remote is 10s). Keep it
@@ -234,7 +303,7 @@ export default function SystemPage() {
       [],
       UPDATE_CHECK_TIMEOUT_MS,
     );
-    Promise.all([
+    void Promise.all([
       take("status", api.getStatus(), setStatus),
       take("host stats", api.getSystemStats(), setStats),
       take("memory", api.getMemory(), setMemory),
@@ -243,6 +312,7 @@ export default function SystemPage() {
       take("hooks", api.getHooks(), setHooks),
       take("curator", api.getCurator(), setCurator),
       take("portal", api.getPortal(), setPortal),
+      take("migrate plan", api.getGatewayMigratePlan(), setMigratePlan),
     ])
       .then(() => setLoadFailures(failed))
       .finally(() => setLoading(false));
@@ -253,7 +323,14 @@ export default function SystemPage() {
   }, [loadAll]);
 
   // ── Gateway lifecycle ──────────────────────────────────────────────
-  const runGateway = async (verb: "start" | "stop" | "restart") => {
+  // A profile served by the shared multiplexer has no gateway of its own: Restart restarts
+  // the ONE process every bot on this device runs in, so confirm first and say so after;
+  // Start/Stop answer 409 with an explanation that belongs in a notice, not a raw error.
+  const sharedGateway = sharedGatewayProfiles(status);
+  const [sharedRestartOpen, setSharedRestartOpen] = useState(false);
+  const [servedNotice, setServedNotice] = useState<string | null>(null);
+  const runGateway = async (verb: "start" | "stop" | "restart"): Promise<boolean> => {
+    setServedNotice(null);
     try {
       if (verb === "start") {
         await api.startGateway();
@@ -267,8 +344,50 @@ export default function SystemPage() {
       }
       showToast(`Gateway ${verb} started`, "success");
       setTimeout(loadAll, 3000);
+      return true;
     } catch (e) {
-      showToast(`Gateway ${verb} failed: ${e}`, "error");
+      const refusal = servedProfileRefusal(e);
+      if (refusal) {
+        setServedNotice(refusal);
+        return false;
+      }
+      showToast(gatewayActionFailedMessage(verb, errorMessage(e), e), "error");
+      return false;
+    }
+  };
+  const requestRestart = () => {
+    if (sharedGateway) {
+      setSharedRestartOpen(true);
+      return;
+    }
+    void runGateway("restart");
+  };
+  // Same completion rule as the Desktop: the restart child exiting 0, or still running when the
+  // bounded poll ends (in a no-service install it BECOMES the gateway and never exits), is
+  // success — then the "(N bots)" toast; a non-zero exit is the action log's failure to show.
+  const restartShared = async () => {
+    const bots = sharedGateway?.length ?? 0;
+    const started = await runGateway("restart");
+    if (!started) return;
+    for (let attempt = 0; attempt < 18; attempt += 1) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const st = await api.getActionStatus("gateway-restart", 1).catch(() => null);
+      if (st && !st.running) {
+        if (st.exit_code != null && st.exit_code !== 0) return;
+        break;
+      }
+    }
+    showToast(sharedGatewayRestartedMessage(bots), "success");
+  };
+
+  const migrateToMultiplex = async () => {
+    try {
+      await api.migrateGatewayToMultiplex();
+      setActiveAction("gateway-migrate");
+      showToast("Migrating to a single multiplexed gateway", "success");
+      setTimeout(loadAll, 5000);
+    } catch (e) {
+      showToast(`Gateway migration failed: ${errorMessage(e)}`, "error");
     }
   };
 
@@ -280,7 +399,7 @@ export default function SystemPage() {
       showToast(curator.paused ? "Curator resumed" : "Curator paused", "success");
       loadAll();
     } catch (e) {
-      showToast(`Curator toggle failed: ${e}`, "error");
+      showToast(`Curator toggle failed: ${errorMessage(e)}`, "error");
     }
   };
 
@@ -298,7 +417,7 @@ export default function SystemPage() {
           showToast(`Reset: ${res.deleted.join(", ") || "nothing"}`, "success");
           loadAll();
         } catch (e) {
-          showToast(`Reset failed: ${e}`, "error");
+          showToast(`Reset failed: ${errorMessage(e)}`, "error");
           throw e;
         }
       },
@@ -324,7 +443,7 @@ export default function SystemPage() {
       setCredLabel("");
       loadAll();
     } catch (e) {
-      showToast(`Failed to add credential: ${e}`, "error");
+      showToast(`Failed to add credential: ${errorMessage(e)}`, "error");
     } finally {
       setAddingCred(false);
     }
@@ -339,7 +458,7 @@ export default function SystemPage() {
           showToast("Credential removed", "success");
           loadAll();
         } catch (e) {
-          showToast(`Failed to remove: ${e}`, "error");
+          showToast(`Failed to remove: ${errorMessage(e)}`, "error");
           throw e;
         }
       },
@@ -354,7 +473,7 @@ export default function SystemPage() {
       setActiveAction(res.name);
       showToast(`${label} started`, "success");
     } catch (e) {
-      showToast(`${label} failed: ${e}`, "error");
+      showToast(`${label} failed: ${errorMessage(e)}`, "error");
     }
   };
 
@@ -366,7 +485,7 @@ export default function SystemPage() {
       setDownloadableBackupArchive(null);
       showToast("Backup started", "success");
     } catch (e) {
-      showToast(`Backup failed: ${e}`, "error");
+      showToast(`Backup failed: ${errorMessage(e)}`, "error");
     }
   };
 
@@ -390,7 +509,9 @@ export default function SystemPage() {
     setDownloadingBackup(true);
     try {
       const res = await api.downloadBackup(archive);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), res.url);
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -401,7 +522,7 @@ export default function SystemPage() {
       link.remove();
       URL.revokeObjectURL(url);
     } catch (e) {
-      showToast(`Download failed: ${e}`, "error");
+      showToast(`Download failed: ${errorMessage(e)}`, "error");
     } finally {
       setDownloadingBackup(false);
     }
@@ -423,17 +544,16 @@ export default function SystemPage() {
       showToast("Import started", "success");
       if (target.kind === "upload") clearImportFile();
     } catch (e) {
-      showToast(`Import failed: ${e}`, "error");
+      showToast(`Import failed: ${errorMessage(e)}`, "error");
     } finally {
       setImportingBackup(false);
     }
   };
 
   // ── Debug share ────────────────────────────────────────────────────
-  // Unlike the fire-and-forget ops above, `debug share` produces shareable
-  // paste URLs that are the whole point — so we surface them as real,
-  // copyable links rather than a log tail.
-  const [shareRedact, setShareRedact] = useState(true);
+  // Unlike the fire-and-forget ops above, `debug share --nous` returns the
+  // staff-only link / reference ID the user hands to support, so we surface
+  // them as copyable values rather than a log tail.
   const [sharing, setSharing] = useState(false);
   const [shareResult, setShareResult] = useState<DebugShareResponse | null>(
     null,
@@ -442,14 +562,13 @@ export default function SystemPage() {
 
   const copyToClipboard = useCallback(
     async (text: string, label: string) => {
-      try {
-        await navigator.clipboard.writeText(text);
+      if (await copyTextToClipboard(text)) {
         setCopiedLabel(label);
         setTimeout(
           () => setCopiedLabel((cur) => (cur === label ? null : cur)),
           1500,
         );
-      } catch {
+      } else {
         showToast("Couldn't copy to clipboard", "error");
       }
     },
@@ -460,21 +579,14 @@ export default function SystemPage() {
     setSharing(true);
     setShareResult(null);
     try {
-      const res = await api.runDebugShare({ redact: shareRedact });
-      setShareResult(res);
-      const n = Object.keys(res.urls).length;
-      showToast(
-        `Uploaded ${n} paste${n === 1 ? "" : "s"}${
-          res.redacted ? " (redacted)" : ""
-        }`,
-        "success",
-      );
+      setShareResult(await api.runDebugShare());
+      showToast("Debug report sent privately to the Nous team", "success");
     } catch (e) {
-      showToast(`Debug share failed: ${e}`, "error");
+      showToast(`Debug share failed: ${errorMessage(e)}`, "error");
     } finally {
       setSharing(false);
     }
-  }, [shareRedact, showToast]);
+  }, [showToast]);
 
 
   // ── Update check / apply ───────────────────────────────────────────
@@ -487,12 +599,7 @@ export default function SystemPage() {
         setUpdateInfo(info);
         if (force) {
           if (info.update_available) {
-            showToast(
-              info.behind && info.behind > 0
-                ? `Update available — ${info.behind} commit${info.behind === 1 ? "" : "s"} behind`
-                : "Update available",
-              "success",
-            );
+            showToast(updateToast(info), "success");
           } else if (info.behind === 0) {
             showToast("You're on the latest version", "success");
           } else if (info.message) {
@@ -500,7 +607,7 @@ export default function SystemPage() {
           }
         }
       } catch (e) {
-        showToast(`Update check failed: ${e}`, "error");
+        showToast(`Update check failed: ${errorMessage(e)}`, "error");
       } finally {
         setCheckingUpdate(false);
       }
@@ -532,7 +639,7 @@ export default function SystemPage() {
       setActiveAction(resp.name ?? "hermes-update");
       showToast("Update started", "success");
     } catch (e) {
-      showToast(`Update failed: ${e}`, "error");
+      showToast(`Update failed: ${errorMessage(e)}`, "error");
     }
   };
 
@@ -543,7 +650,7 @@ export default function SystemPage() {
         setActiveAction(res.name);
         showToast("Checkpoint prune started", "success");
       } catch (e) {
-        showToast(`Prune failed: ${e}`, "error");
+        showToast(`Prune failed: ${errorMessage(e)}`, "error");
         throw e;
       }
     }, [showToast]),
@@ -571,7 +678,7 @@ export default function SystemPage() {
       setHookModalOpen(false);
       loadAll();
     } catch (e) {
-      showToast(`Failed to create hook: ${e}`, "error");
+      showToast(`Failed to create hook: ${errorMessage(e)}`, "error");
     } finally {
       setCreatingHook(false);
     }
@@ -588,7 +695,7 @@ export default function SystemPage() {
           showToast("Hook removed", "success");
           loadAll();
         } catch (e) {
-          showToast(`Failed to remove hook: ${e}`, "error");
+          showToast(`Failed to remove hook: ${errorMessage(e)}`, "error");
           throw e;
         }
       },
@@ -598,9 +705,6 @@ export default function SystemPage() {
 
   const gatewayRunning = status?.gateway_running;
   const canUpdateHermes = status?.can_update_hermes !== false;
-  const activeMemoryProvider = memory?.active
-    ? memory.providers.find((provider) => provider.name === memory.active)
-    : null;
   const validEvents = hooks?.valid_events?.length
     ? hooks.valid_events
     : HOOK_EVENTS_FALLBACK;
@@ -616,6 +720,18 @@ export default function SystemPage() {
         onChange={(event) => {
           setImportFile(event.currentTarget.files?.[0] ?? null);
         }}
+      />
+
+      <ConfirmDialog
+        open={sharedRestartOpen}
+        onCancel={() => setSharedRestartOpen(false)}
+        onConfirm={() => {
+          setSharedRestartOpen(false);
+          void restartShared();
+        }}
+        title="Restart the shared gateway?"
+        description={sharedGatewayRestartDescription(sharedGateway ?? [])}
+        confirmLabel="Restart all"
       />
 
       <ConfirmDialog
@@ -781,24 +897,12 @@ export default function SystemPage() {
         />
       )}
 
-      {loading && (
-        <Card>
-          <CardContent className="py-4">
-            <p className="text-sm font-medium">Loading system details…</p>
-            <p className="text-sm text-muted-foreground">
-              Host and gateway numbers appear only after a successful API
-              read. This page will not invent them.
-            </p>
-          </CardContent>
-        </Card>
-      )}
-      {!loading && (
-        <SystemUnavailableNotice
-          failures={loadFailures}
-          hasAnyPayload={Boolean(status || stats || memory || portal || curator)}
-          onRetry={loadAll}
-        />
-      )}
+      <SystemLoadState
+        loading={loading}
+        failures={loadFailures}
+        hasAnyPayload={[status, stats, memory, portal, curator].some(Boolean)}
+        onRetry={loadAll}
+      />
 
       {/* ── Host / system stats ───────────────────────────────────── */}
       {stats && (
@@ -808,88 +912,11 @@ export default function SystemPage() {
         </H2>
         <Card>
           <CardContent className="py-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-y-3 gap-x-6 text-sm">
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">OS</div>
-                <div>{stats.os ?? "—"}{stats.os_release ? ` ${stats.os_release}` : ""}</div>
-              </div>
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">Arch</div>
-                <div>{stats.arch ?? "—"}</div>
-              </div>
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">Host</div>
-                <div className="truncate">{stats.hostname ?? "—"}</div>
-              </div>
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">Python</div>
-                <div>{stats.python_impl ?? "—"}{stats.python_version ? ` ${stats.python_version}` : ""}</div>
-              </div>
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground">Hermes</div>
-                <div className="flex items-center gap-2">
-                  <span>{stats.hermes_version ? `v${stats.hermes_version}` : "—"}</span>
-                  {canUpdateHermes &&
-                    updateInfo &&
-                    (updateInfo.update_available ? (
-                      <Badge tone="warning">
-                        {updateInfo.behind && updateInfo.behind > 0
-                          ? `${updateInfo.behind} behind`
-                          : "update available"}
-                      </Badge>
-                    ) : updateInfo.behind === 0 ? (
-                      <Badge tone="success">latest</Badge>
-                    ) : null)}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                  <Cpu className="h-3 w-3" /> CPU
-                </div>
-                <div>
-                  {stats.cpu_count ?? "—"} cores
-                  {typeof stats.cpu_percent === "number"
-                    ? ` · ${stats.cpu_percent.toFixed(0)}%`
-                    : ""}
-                </div>
-              </div>
-              {stats.memory && (
-                <div>
-                  <div className="text-xs uppercase tracking-wider text-muted-foreground">Memory</div>
-                  <div>
-                    {formatBytes(stats.memory.used)} / {formatBytes(stats.memory.total)} ({stats.memory.percent}%)
-                  </div>
-                </div>
-              )}
-              {stats.disk && (
-                <div>
-                  <div className="text-xs uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                    <HardDrive className="h-3 w-3" /> Disk
-                  </div>
-                  <div>
-                    {formatBytes(stats.disk.used)} / {formatBytes(stats.disk.total)} ({stats.disk.percent}%)
-                  </div>
-                </div>
-              )}
-              {typeof stats.uptime_seconds === "number" && (
-                <div>
-                  <div className="text-xs uppercase tracking-wider text-muted-foreground">Uptime</div>
-                  <div>{formatDuration(stats.uptime_seconds)}</div>
-                </div>
-              )}
-              {stats.load_avg && stats.load_avg.length >= 3 && (
-                <div>
-                  <div className="text-xs uppercase tracking-wider text-muted-foreground">Load avg</div>
-                  <div>{stats.load_avg.map((n) => n.toFixed(2)).join(" / ")}</div>
-                </div>
-              )}
-            </div>
-            {stats && !stats.psutil && (
-              <p className="mt-3 text-xs text-muted-foreground">
-                Install the <span className="font-mono">psutil</span> extra for
-                CPU / memory / disk metrics.
-              </p>
-            )}
+            <HostStatsGrid
+              stats={stats}
+              updateInfo={canUpdateHermes ? updateInfo : null}
+              updateLabel={updateBadge}
+            />
             {canUpdateHermes && (
               <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-4">
                 <Button
@@ -1033,9 +1060,13 @@ export default function SystemPage() {
                 {gatewayRunning ? "running" : "stopped"}
               </Badge>
               <span className="text-sm text-muted-foreground">
-                {status?.gateway_state ?? "—"}
-                {status?.gateway_pid ? ` · pid ${status.gateway_pid}` : ""}
+                {gatewayStateDescription(status?.gateway_state, gatewayRunning)}
               </span>
+              {gatewayStateNeedsLogs(status?.gateway_state) && (
+                <Link to="/logs?file=gateway" className="text-sm underline">
+                  Open logs
+                </Link>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <Button
@@ -1050,7 +1081,7 @@ export default function SystemPage() {
               <Button
                 size="sm"
                 className="uppercase"
-                onClick={() => runGateway("restart")}
+                onClick={requestRestart}
                 prefix={<RotateCw className="h-3.5 w-3.5" />}
               >
                 Restart
@@ -1067,69 +1098,19 @@ export default function SystemPage() {
               </Button>
             </div>
           </CardContent>
+          {(sharedGateway || servedNotice) && (
+            <CardContent className="border-t border-current/10 py-3 text-xs text-muted-foreground" data-slot="shared-gateway-notice">
+              {servedNotice ?? `Served by the shared gateway with ${sharedGateway!.join(", ")}.`}
+            </CardContent>
+          )}
+          {migratePlan && <MultiplexMigrateOffer plan={migratePlan} onMigrate={migrateToMultiplex} />}
         </Card>
+        <BackendMigrationCard />
       </section>
       )}
 
       {/* ── Memory ────────────────────────────────────────────────── */}
-      {memory && (
-      <section className="flex flex-col gap-3">
-        <H2 variant="sm" className="flex items-center gap-2 text-muted-foreground">
-          <Brain className="h-4 w-4" /> Memory
-        </H2>
-        <Card>
-          <CardContent className="flex flex-col gap-4 py-4">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <span>
-                External provider:{" "}
-                <span className="font-mono text-foreground">
-                  {memory?.active || "built-in only"}
-                </span>
-              </span>
-              {activeMemoryProvider && (
-                <Badge tone={MEMORY_STATUS_TONE[activeMemoryProvider.status]}>
-                  {MEMORY_STATUS_LABEL[activeMemoryProvider.status]}
-                </Badge>
-              )}
-              <Link to="/plugins" className={SYSTEM_IN_PAGE_LINK}>
-                Change in Plugins →
-              </Link>
-              <span className="ml-auto inline-flex min-h-[24px] items-center gap-1">
-                Provider setup:{" "}
-                <Link to="/plugins" className={SYSTEM_IN_PAGE_LINK}>
-                  configure in Plugins
-                </Link>
-              </span>
-            </div>
-
-            {activeMemoryProvider?.status === "missing" && (
-              <p className="border border-destructive/50 px-3 py-2 text-xs text-destructive">
-                The configured provider is no longer installed. Switch to built-in memory or configure another provider in Plugins.
-              </p>
-            )}
-
-            <div className="flex flex-wrap items-center gap-3 border-t border-border pt-3">
-              <span className="text-xs text-muted-foreground">
-                Built-in files — MEMORY.md:{" "}
-                {formatBytes(memory.builtin_files.memory ?? 0)} · USER.md:{" "}
-                {formatBytes(memory.builtin_files.user ?? 0)}
-              </span>
-              <div className="flex items-center gap-2 ml-auto">
-                <Button size="sm" ghost className="text-destructive" onClick={() => memoryReset.requestDelete("memory")}>
-                  Reset MEMORY.md
-                </Button>
-                <Button size="sm" ghost className="text-destructive" onClick={() => memoryReset.requestDelete("user")}>
-                  Reset USER.md
-                </Button>
-                <Button size="sm" ghost className="text-destructive" onClick={() => memoryReset.requestDelete("all")}>
-                  Reset all
-                </Button>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      </section>
-      )}
+      <MemorySection memory={memory} onReset={memoryReset.requestDelete} />
 
       {/* ── Credential pool ───────────────────────────────────────── */}
       <section className="flex flex-col gap-3">
@@ -1331,9 +1312,9 @@ export default function SystemPage() {
           </CardContent>
         </Card>
 
-        {/* Debug share — uploads a redacted report + logs, returns shareable
-            links. Separated from the buttons above because its output is
-            persistent, copyable URLs, not a fire-and-forget log tail. */}
+        {/* Debug share — `hermes debug share --nous`: full logs go privately to
+            Nous storage. Separated from the buttons above because its output is
+            a copyable staff link / reference ID, not a fire-and-forget log tail. */}
         <Card>
           <CardContent className="flex flex-col gap-3 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1342,119 +1323,59 @@ export default function SystemPage() {
                 <div className="flex flex-col">
                   <span className="text-sm font-medium">Share debug report</span>
                   <span className="text-xs text-muted-foreground max-w-prose">
-                    Uploads system info + logs to a public paste service and
-                    returns links to send the Hermes team. Pastes auto-delete
-                    after 6 hours.
+                    Sends a debug bundle with full logs (secrets redacted) privately to the Nous team, the
+                    same as <code>hermes debug share --nous</code>. Not a public paste; only Nous staff can
+                    view it, and it auto-deletes after 14 days.
                   </span>
                 </div>
               </div>
-              <Button
-                size="sm"
-                disabled={sharing}
-                prefix={
-                  sharing ? (
-                    <Spinner className="h-3.5 w-3.5" />
-                  ) : (
-                    <Share2 className="h-3.5 w-3.5" />
-                  )
-                }
-                onClick={() => void runDebugShare()}
-              >
-                {sharing ? "Uploading…" : "Generate share link"}
-              </Button>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <Checkbox
-                aria-label="Redact credential-shaped tokens before upload"
-                checked={shareRedact}
-                className="min-h-[24px] min-w-[24px]"
-                disabled={sharing}
-                id="share-redact"
-                onCheckedChange={(checked) => setShareRedact(checked === true)}
+              <DebugShareButton
+                sharing={sharing}
+                onConfirm={() => void runDebugShare()}
               />
-
-              <Label
-                className="cursor-pointer select-none text-xs font-normal normal-case tracking-normal text-muted-foreground"
-                htmlFor="share-redact"
-              >
-                Redact credential-shaped tokens before upload (recommended)
-              </Label>
             </div>
 
             {shareResult && (
               <div className="flex flex-col gap-2 border-t border-border pt-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Badge tone="success">uploaded</Badge>
-                    {shareResult.redacted ? (
-                      <Badge tone="outline">redacted</Badge>
-                    ) : (
-                      <Badge tone="warning">not redacted</Badge>
-                    )}
-                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <Clock className="h-3 w-3" />
-                      auto-deletes in{" "}
-                      {Math.round(shareResult.auto_delete_seconds / 3600)}h
-                    </span>
-                  </div>
-                  {Object.keys(shareResult.urls).length > 1 && (
-                    <Button
-                      size="sm"
-                      ghost
-                      prefix={
-                        copiedLabel === "__all__" ? (
-                          <Check className="h-3.5 w-3.5" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )
-                      }
-                      onClick={() =>
-                        void copyToClipboard(
-                          Object.entries(shareResult.urls)
-                            .map(([label, url]) => `${label}: ${url}`)
-                            .join("\n"),
-                          "__all__",
-                        )
-                      }
-                    >
-                      Copy all
-                    </Button>
-                  )}
-                </div>
-
-                {Object.entries(shareResult.urls).map(([label, url]) => (
-                  <div
-                    key={label}
-                    className="flex items-center gap-2 bg-background/50 border border-border px-3 py-2"
-                  >
-                    <Link2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <span className="font-mono text-xs shrink-0 w-24 truncate text-muted-foreground">
-                      {label}
-                    </span>
-                    <a
-                      href={url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="font-mono text-xs truncate flex-1 text-primary hover:underline"
-                    >
-                      {url}
-                    </a>
-                    <Button
-                      ghost
-                      size="icon"
-                      aria-label={`Copy ${label} link`}
-                      onClick={() => void copyToClipboard(url, label)}
-                    >
-                      {copiedLabel === label ? <Check /> : <Copy />}
-                    </Button>
-                  </div>
-                ))}
-
-                {shareResult.failures.length > 0 && (
-                  <span className="text-xs text-destructive">
-                    Some logs failed to upload: {shareResult.failures.join("; ")}
+                <div className="flex items-center gap-2">
+                  <Badge tone="success">sent to Nous</Badge>
+                  <Badge tone="outline">redacted</Badge>
+                  <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                    <Clock className="h-3 w-3" />
+                    auto-deletes after 14 days
                   </span>
+                </div>
+                <span className="text-xs text-muted-foreground">
+                  Only Nous staff can open this link. Share it, or the reference ID, in your
+                  support thread.
+                </span>
+
+                {(
+                  [
+                    ["Staff link", shareResult.view_url],
+                    ["Reference ID", shareResult.upload_id],
+                  ] as const
+                ).map(([label, value]) =>
+                  value ? (
+                    <div
+                      key={label}
+                      className="flex items-center gap-2 bg-background/50 border border-border px-3 py-2"
+                    >
+                      <Link2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      <span className="font-mono text-xs shrink-0 w-24 truncate text-muted-foreground">
+                        {label}
+                      </span>
+                      <span className="font-mono text-xs truncate flex-1">{value}</span>
+                      <Button
+                        ghost
+                        size="icon"
+                        aria-label={`Copy ${label}`}
+                        onClick={() => void copyToClipboard(value, label)}
+                      >
+                        {copiedLabel === label ? <Check /> : <Copy />}
+                      </Button>
+                    </div>
+                  ) : null,
                 )}
               </div>
             )}
@@ -1529,5 +1450,81 @@ export default function SystemPage() {
         ))}
       </section>
     </div>
+  );
+}
+
+/** Memory card: which provider is active and the always-on built-in layer (#145175). */
+function MemorySection({
+  memory,
+  onReset,
+}: {
+  memory: MemoryStatus | null;
+  onReset: (target: "all" | "memory" | "user") => void;
+}) {
+  const { t } = useI18n();
+  const activeMemoryProvider = memory?.active
+    ? memory.providers.find((provider) => provider.name === memory.active)
+    : null;
+
+  return (
+      <section className="flex flex-col gap-3">
+        <H2 variant="sm" className="flex items-center gap-2 text-muted-foreground">
+          <Brain className="h-4 w-4" /> Memory
+        </H2>
+        <Card>
+          <CardContent className="flex flex-col gap-4 py-4">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span>
+                {t.systemMemory.activeProvider}:{" "}
+                <span className="font-mono text-foreground">
+                  {memory?.active || t.systemMemory.noProvider}
+                </span>
+              </span>
+              {activeMemoryProvider && (
+                <Badge tone={MEMORY_STATUS_TONE[activeMemoryProvider.status]}>
+                  {MEMORY_STATUS_LABEL[activeMemoryProvider.status]}
+                </Badge>
+              )}
+              <Link to="/plugins" className={SYSTEM_IN_PAGE_LINK}>
+                Change in Plugins →
+              </Link>
+              <span className="ml-auto inline-flex min-h-[24px] items-center gap-1">
+                Provider setup:{" "}
+                <Link to="/plugins" className={SYSTEM_IN_PAGE_LINK}>
+                  configure in Plugins
+                </Link>
+              </span>
+            </div>
+
+            {activeMemoryProvider?.status === "missing" && (
+              <p className="border border-destructive/50 px-3 py-2 text-xs text-destructive">
+                The configured provider is no longer installed. Switch to built-in memory or configure another provider in Plugins.
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 border-t border-border pt-3">
+              <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                <span>
+                  <span className="text-foreground">{t.systemMemory.builtinLayer}</span>
+                  {" "}· MEMORY.md: {formatBytes(memory?.builtin_files.memory ?? 0)} · USER.md:{" "}
+                  {formatBytes(memory?.builtin_files.user ?? 0)}
+                </span>
+                <span>{t.systemMemory.builtinNote}</span>
+              </div>
+              <div className="flex items-center gap-2 ml-auto">
+                <Button size="sm" ghost className="text-destructive" onClick={() => onReset("memory")}>
+                  Reset MEMORY.md
+                </Button>
+                <Button size="sm" ghost className="text-destructive" onClick={() => onReset("user")}>
+                  Reset USER.md
+                </Button>
+                <Button size="sm" ghost className="text-destructive" onClick={() => onReset("all")}>
+                  Reset all
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </section>
   );
 }

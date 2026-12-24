@@ -23,7 +23,7 @@ concurrency:
 jobs:
   reply-to-skill-tests:
     name: Count Reply-To skill tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hermes-agent]
     timeout-minutes: 20
     steps:
       - name: Checkout

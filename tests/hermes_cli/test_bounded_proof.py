@@ -6,7 +6,7 @@ import pytest
 
 
 def _install_runtime_stubs(monkeypatch, *, effective_tools=None):
-    import hermes_cli.oneshot as oneshot
+    from hermes_cli import oneshot
 
     captured = {}
 
@@ -111,7 +111,7 @@ def test_bounded_proof_rejects_any_effective_tool_before_provider(monkeypatch):
 
 
 def test_provider_attempt_guard_blocks_a_second_dispatch():
-    from agent.conversation_loop import _record_bounded_proof_provider_attempt
+    from agent.turn_api_call import record_bounded_proof_provider_attempt as _record_bounded_proof_provider_attempt
 
     agent = type("ProofAgent", (), {})()
     agent.provider = "fixture-provider"
@@ -132,7 +132,7 @@ def test_provider_attempt_guard_blocks_a_second_dispatch():
 
 
 def test_bounded_proof_cli_writes_complete_create_once_result(monkeypatch, tmp_path):
-    import hermes_cli.bounded_proof as bounded_proof
+    from hermes_cli import bounded_proof
 
     input_path = tmp_path / "input.md"
     result_path = tmp_path / "result.json"

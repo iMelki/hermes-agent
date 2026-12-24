@@ -283,7 +283,7 @@ def _resolver_statement(
     return assignment
 
 
-def _preview_raw_node(node: ast.AST) -> ast.Attribute | None:
+def _preview_raw_node(node: ast.AST | None) -> ast.Attribute | None:
     if not isinstance(node, ast.Call) or node.args or node.keywords:
         return None
     if not isinstance(node.func, ast.Attribute) or node.func.attr != "decode":
@@ -303,7 +303,7 @@ def _preview_raw_node(node: ast.AST) -> ast.Attribute | None:
     return raw
 
 
-def _is_original_thread_id(node: ast.AST) -> bool:
+def _is_original_thread_id(node: ast.AST | None) -> bool:
     return (
         isinstance(node, ast.Subscript)
         and isinstance(node.value, ast.Name)
@@ -404,9 +404,13 @@ def _send_flow_findings(
             body_names.append(values[0])
     branch = _nearest_parent(sends[0], ast.If, parents)
     same_branch = branch is not None and _nearest_parent(sends[1], ast.If, parents) is branch
-    if not same_branch or parents.get(branch) is not reply_function:
-        findings.append("send-branch-shape")
-    elif not isinstance(branch.test, ast.Name) or branch.test.id != "use_gws":
+    if (
+        not isinstance(branch, ast.If)
+        or not same_branch
+        or parents.get(branch) is not reply_function
+        or not isinstance(branch.test, ast.Name)
+        or branch.test.id != "use_gws"
+    ):
         findings.append("send-branch-shape")
     else:
         gws_send = next(call for call in sends if _send_kind(call) == "gws")
