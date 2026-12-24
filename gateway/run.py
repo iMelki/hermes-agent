@@ -633,10 +633,10 @@ def _rate_limit_reply(text: str) -> str:
     """Name the reset window a quota 429 carries (``resets_in_seconds`` body field, the credential
     pool's ``retry after Ns``, ``resets in 4hr``) so a weekly cap is not sold as "wait a moment"
     (#89401). One grammar table with the retry loop: ``agent.retry_utils.RETRY_DELAY_PATTERNS``."""
-    from agent.retry_utils import format_reset_window, reset_delay_from_message
+    from agent.retry_utils import format_reset_window, reset_delay_from_message, short_window_reply_key
     seconds = reset_delay_from_message(text) or 0
     if seconds < 120:
-        return t("gateway.errors.rate_limited")
+        return t(short_window_reply_key(text))
     return t("gateway.errors.usage_limit_resets", window=format_reset_window(seconds))
 
 

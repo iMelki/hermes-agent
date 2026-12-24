@@ -117,3 +117,6 @@ tests/fixtures/prompt_surface/** text eol=lf
 /tools/write_approval.py linguist-generated=true
 /toolsets.py linguist-generated=true
 # END shims
+
+# Keep the SHA-256-pinned canonical reply resolver byte-identical on Windows.
+optional-skills/productivity/google-workspace/scripts/_email_reply_preview.py text eol=lf

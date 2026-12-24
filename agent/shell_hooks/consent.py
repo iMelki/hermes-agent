@@ -169,7 +169,7 @@ def revoke(command: str) -> int:
         data["approvals"] = [e for e in data.get("approvals", []) if not _entry_matches(e, None, command)]
         return before - len(data["approvals"])
 
-_SCRIPT_EXTENSIONS: tuple[str, ...] = (".sh", ".bash", ".zsh", ".fish", ".py", ".pyw", ".rb", ".pl", ".lua", ".js", ".mjs", ".cjs", ".ts")
+_SCRIPT_EXTENSIONS: tuple[str, ...] = (".sh", ".bash", ".zsh", ".fish", ".cmd", ".bat", ".py", ".pyw", ".rb", ".pl", ".lua", ".js", ".mjs", ".cjs", ".ts")
 
 
 def _command_script_path(command: str) -> str:
@@ -179,7 +179,7 @@ def _command_script_path(command: str) -> str:
     except ValueError:
         return command
     return (next((p for p in parts if p.lower().endswith(_SCRIPT_EXTENSIONS)), None)
-            or next((p for p in parts if "/" in p or p.startswith("~")), None) or parts[0])
+            or next((p for p in parts if "/" in p or "\\" in p or p.startswith("~")), None) or parts[0])
 
 
 def _resolve_effective_accept(cfg: dict[str, Any], accept_hooks_arg: bool) -> bool:

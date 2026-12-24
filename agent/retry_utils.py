@@ -335,3 +335,15 @@ def provider_retry_after_seconds(error: Any) -> Optional[float]:
                 # A top-level retry_after can coexist with a nested error object.
                 value = parse_retry_after_seconds(body.get("retry_after"))
     return value if value is not None and value > 0 else None
+
+
+# Plan/quota exhaustion is not transient rate limiting: waiting a moment will not clear it, so a
+# reply with no known reset window must not say "wait a moment" for it (fork commit e3cc61660b).
+_USAGE_LIMIT_EXHAUSTED_RE = re.compile(r"(usage\s+limit|quota\s+exhausted|insufficient[_\s]quota)", re.IGNORECASE)
+
+
+def short_window_reply_key(text: str) -> str:
+    """Locale key for a rate-limit reply whose reset window is unknown or under two minutes."""
+    if _USAGE_LIMIT_EXHAUSTED_RE.search(text or ""):
+        return "gateway.errors.usage_limit_exhausted"
+    return "gateway.errors.rate_limited"

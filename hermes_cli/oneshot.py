@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # Not used here: re-exported only so ``hermes_cli.oneshot.get_fallback_chain`` stays importable and
 # patchable as on main (external operator scripts set it). The ``-z`` run reads the fallback chain
@@ -140,3 +141,219 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
         out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Fork (iMelki): in-process agent run for the bounded report-only proof mode
+# (``hermes_cli.bounded_proof``, docs/bounded-proof.md). Upstream ``hermes -z``
+# now runs through the gateway; the proof keeps its own in-process runner so it
+# can pin one provider attempt, zero tools, no fallback and a token cap.
+# ---------------------------------------------------------------------------
+def _create_session_db_for_oneshot():
+    """Session store for the in-process proof run: none.
+
+    Upstream's session store is the gateway's (``hermes_cli.gateway_session_store``, the gateway
+    is the single writer), which this in-process runner does not start. A bounded proof runs with
+    zero tools (no ``session_search``) and its JSON report is the record, so it persists nothing.
+    """
+
+
+def _run_agent(
+    prompt: str,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+    toolsets: object = None,
+    use_config_toolsets: bool = True,
+    proof_controls: Optional[dict[str, Any]] = None,
+) -> tuple[str, dict]:
+    """Build an AIAgent exactly like a normal CLI chat turn would, then
+    run a single conversation.  Returns ``(final_response, run_result)``."""
+    # Imports are local so they don't run when hermes is invoked for
+    # other commands (keeps top-level CLI startup cheap).
+    from hermes_cli.config import load_config
+    from hermes_cli.models import detect_provider_for_model
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from hermes_cli.tools_config import _get_platform_tools
+    from run_agent import AIAgent
+
+    cfg = load_config()
+
+    controls = dict(proof_controls or {})
+    proof_mode = bool(controls)
+    if proof_mode:
+        if controls.get("max_provider_attempts") != 1:
+            raise ValueError("bounded proof requires max_provider_attempts=1")
+        if controls.get("allow_fallback", False):
+            raise ValueError("bounded proof does not allow fallback providers")
+        if not controls.get("force_no_tools", False):
+            raise ValueError("bounded proof requires force_no_tools=true")
+        if int(controls.get("max_output_tokens") or 0) < 1:
+            raise ValueError("bounded proof requires a positive max_output_tokens")
+
+    # Resolve effective model: explicit arg → env var → config.
+    model_cfg = cfg.get("model") or {}
+    if isinstance(model_cfg, str):
+        cfg_model = model_cfg
+    else:
+        cfg_model = model_cfg.get("default") or model_cfg.get("model") or ""
+
+    env_model = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
+    effective_model = (model or "").strip() or env_model or cfg_model
+
+    # Resolve effective provider: explicit arg → (auto-detect from model if
+    # model was explicit) → env / config (handled inside resolve_runtime_provider).
+    #
+    # When --model is given without --provider, auto-detect the provider that
+    # serves that model — same semantic as `/model <name>` in an interactive
+    # session.  Without this, resolve_runtime_provider() would fall back to
+    # the user's configured default provider, which may not host the model
+    # the caller just asked for.
+    effective_provider = (provider or "").strip() or None
+    explicit_base_url_from_alias: Optional[str] = None
+    if effective_provider is None and (model or env_model):
+        # Only auto-detect when the model was explicitly requested via arg or
+        # env var (not when it came from config — that's the "use my defaults"
+        # path and the configured provider is already correct).
+        explicit_model = (model or "").strip() or env_model
+        if explicit_model:
+            # First check DIRECT_ALIASES populated from config.yaml `model_aliases:`.
+            # These map a user-defined alias to (model, provider, base_url) for
+            # endpoints not in any catalog (local servers, custom proxies, etc.).
+            try:
+                from hermes_cli import model_switch as _ms
+                _ms._ensure_direct_aliases()
+                direct = _ms.DIRECT_ALIASES.get(explicit_model.strip().lower())
+            except Exception:
+                logging.debug("oneshot: model alias lookup failed", exc_info=True)
+                direct = None
+            if direct is not None:
+                effective_model = direct.model
+                effective_provider = direct.provider
+                if direct.base_url:
+                    explicit_base_url_from_alias = direct.base_url.rstrip("/")
+            else:
+                cfg_provider = ""
+                if isinstance(model_cfg, dict):
+                    cfg_provider = str(model_cfg.get("provider") or "").strip().lower()
+                current_provider = (
+                    cfg_provider
+                    or os.getenv("HERMES_INFERENCE_PROVIDER", "").strip().lower()
+                    or "auto"
+                )
+                detected = detect_provider_for_model(explicit_model, current_provider)
+                if detected:
+                    effective_provider, effective_model = detected
+
+    runtime = resolve_runtime_provider(
+        requested=effective_provider,
+        target_model=effective_model or None,
+        explicit_base_url=explicit_base_url_from_alias,
+    )
+
+    # Pull in explicit toolsets when provided; otherwise use whatever the user
+    # has enabled for "cli". sorted() gives stable ordering for config-derived
+    # sets; explicit values preserve user order.
+    toolsets_list = _normalize_toolsets(toolsets)
+    if toolsets_list is None and use_config_toolsets:
+        toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
+    if proof_mode:
+        toolsets_list = []
+
+    session_db = _create_session_db_for_oneshot()
+    # Read the effective fallback chain from profile config so oneshot workers
+    # honour the same merge semantics as interactive CLI and gateway sessions.
+    _fb = get_fallback_chain(cfg)
+
+    proof_tool_events: list[dict[str, Any]] = []
+
+    def _proof_tool_start(call_id, name, _args):
+        proof_tool_events.append({
+            "sequence": len(proof_tool_events) + 1,
+            "type": "tool_start",
+            "call_id": str(call_id),
+            "name": str(name),
+        })
+
+    # The CLI passes the whole fallback chain here too (hermes_cli/cli_init_mixin.py).
+    fallback_chain: Any = None if proof_mode else (_fb or None)
+    agent: Any = AIAgent(
+        api_key=runtime.get("api_key"),
+        base_url=runtime.get("base_url"),
+        provider=runtime.get("provider"),
+        api_mode=runtime.get("api_mode"),
+        model=effective_model,
+        enabled_toolsets=toolsets_list,
+        quiet_mode=True,
+        platform="cli",
+        max_tokens=controls.get("max_output_tokens") if proof_mode else None,
+        session_db=session_db,
+        credential_pool=None if proof_mode else runtime.get("credential_pool"),
+        fallback_model=fallback_chain,
+        tool_start_callback=_proof_tool_start if proof_mode else None,
+        # Interactive callbacks are intentionally NOT wired beyond this
+        # one.  In oneshot mode there's no user sitting at a terminal:
+        #   - clarify  → returns a synthetic "pick a default" instruction
+        #                so the agent continues instead of stalling on
+        #                the tool's built-in "not available" error
+        #   - sudo password prompt → terminal_tool gates on
+        #                HERMES_INTERACTIVE which we never set
+        #   - shell-hook approval → auto-approved via HERMES_ACCEPT_HOOKS=1
+        #                (set above); also falls back to deny on non-tty
+        #   - dangerous-command approval → bypassed via HERMES_YOLO_MODE=1
+        #   - skill secret capture → returns gracefully when no callback set
+        clarify_callback=_oneshot_clarify_callback,
+    )
+
+    # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
+    # display callbacks that would bypass our stdout capture.
+    agent.suppress_status_output = True
+    agent.stream_delta_callback = None
+    agent.tool_gen_callback = None
+
+    if proof_mode:
+        if agent.valid_tool_names:
+            raise RuntimeError(
+                "bounded proof expected zero effective tools, got: "
+                + ", ".join(sorted(agent.valid_tool_names))
+            )
+        agent._api_max_retries = 1
+        agent._proof_provider_attempt_limit = 1
+        agent._proof_provider_attempt_count = 0
+        agent._proof_blocked_provider_attempt_count = 0
+        agent._proof_provider_attempt_events = []
+
+    result = agent.run_conversation(prompt)
+    if proof_mode:
+        result["proof"] = {
+            "provider": agent.provider,
+            "model": agent.model,
+            "api_mode": agent.api_mode,
+            "session_id": agent.session_id,
+            "provider_attempts": list(agent._proof_provider_attempt_events),
+            "provider_attempt_count": agent._proof_provider_attempt_count,
+            "blocked_provider_attempt_count": agent._proof_blocked_provider_attempt_count,
+            "tool_events": list(proof_tool_events),
+            "tool_event_count": len(proof_tool_events),
+            "requested_toolsets": [],
+            "effective_toolsets": [],
+            "effective_tools": sorted(agent.valid_tool_names),
+            "fallback_allowed": False,
+            "fallback_activated": bool(getattr(agent, "_fallback_activated", False)),
+            "max_output_tokens": controls["max_output_tokens"],
+            "reported_output_tokens": agent.session_output_tokens,
+        }
+    return (result.get("final_response") or "", result)
+
+
+def _oneshot_clarify_callback(question: str, choices=None) -> str:
+    """Clarify is disabled in oneshot mode — tell the agent to pick a
+    default and proceed instead of stalling or erroring."""
+    if choices:
+        return (
+            f"[oneshot mode: no user available. Pick the best option from "
+            f"{choices} using your own judgment and continue.]"
+        )
+    return (
+        "[oneshot mode: no user available. Make the most reasonable "
+        "assumption you can and continue.]"
+    )

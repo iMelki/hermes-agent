@@ -9,8 +9,10 @@ covered in ``test_shell_hooks_consent.py``.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -111,6 +113,55 @@ class TestMatcher:
 
 
 # ── End-to-end subprocess behaviour ───────────────────────────────────────
+
+
+class TestWindowsHookCommands:
+    """Fork (iMelki): native Windows .cmd/.bat hooks keep their real path."""
+
+    def test_windows_hook_path_preserves_backslashes_and_quoted_spaces(self, monkeypatch):
+        from agent.shell_hooks import consent
+        from hermes_cli import _subprocess_compat
+
+        monkeypatch.setattr(_subprocess_compat, "IS_WINDOWS", True)
+        cases = (
+            (r"C:\Users\Test\AppData\Local\Hermes\hooks\start.cmd",
+             r"C:\Users\Test\AppData\Local\Hermes\hooks\start.cmd", []),
+            (r'"C:\Program Files\Hermes\hooks\start.cmd" "two words"',
+             r"C:\Program Files\Hermes\hooks\start.cmd", ["two words"]),
+            (r"C:\hooks\start", r"C:\hooks\start", []),
+        )
+        for command, path, args in cases:
+            assert consent._command_script_path(command) == path
+            assert _subprocess_compat.split_command_line(command) == [path, *args]
+
+    def test_batch_extensions_count_as_scripts(self):
+        from agent.shell_hooks import consent
+
+        assert consent._command_script_path("cmd /c hooks/start.bat") == "hooks/start.bat"
+        assert consent._command_script_path("runner start.cmd") == "start.cmd"
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows batch execution")
+    @pytest.mark.parametrize("quoted_path", [False, True])
+    def test_windows_cmd_hook_runs_and_doctor_matches(self, tmp_path, quoted_path):
+        """Real batch launch, stdin delivery, and doctor path agree on Windows."""
+        from agent.shell_hooks import consent
+
+        hook_dir = tmp_path / ("Hermes hooks" if quoted_path else "hooks")
+        hook_dir.mkdir()
+        script = hook_dir / "session-start.cmd"
+        script.write_text('@echo off\nmore > "%~dp0payload.json"\necho {}\n')
+        command = f'"{script}"' if quoted_path else str(script)
+        spec = shell_hooks.ShellHookSpec(event="on_session_start", command=command)
+
+        result = shell_hooks.run_once(spec, {"session_id": "windows-test"})
+
+        assert result["error"] is None
+        assert result["returncode"] == 0
+        assert consent._command_script_path(command) == str(script)
+        assert shell_hooks.script_is_executable(command)
+        assert shell_hooks.script_mtime_iso(command) is not None
+        payload = json.loads((hook_dir / "payload.json").read_text())
+        assert payload["session_id"] == "windows-test"
 
 
 @pytest.mark.platforms("linux")

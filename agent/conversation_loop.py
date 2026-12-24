@@ -45,6 +45,7 @@ from agent.turn_scripted_prelude import Prelude, play_prelude
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
+from agent.turn_api_call import IncompatibleTextOnlyRoute, handle_text_only_route
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import RequestDeferred, build_api_request, handle_refused_api_attempt
 from agent.turn_failure_copy import failed_turn_notice, site_copy
@@ -1589,6 +1590,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
                 return None
         except (RequestBlocked, SdkMiddlewareError, RequestDeferred) as refusal:
             return handle_refused_api_attempt(agent, s, refusal)
+        except IncompatibleTextOnlyRoute:
+            return handle_text_only_route(agent, s)
         except InterruptedError:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None

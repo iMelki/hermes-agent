@@ -24,3 +24,6 @@ self-hosted-runner:
     - windows-latest-32-arm-core
     - windows-latest-16-core-arm
     - windows-latest-8-core-arm
+    # Fork (iMelki): CI runs only on the owner's self-hosted runners.
+    - hermes-agent
+    - arm64

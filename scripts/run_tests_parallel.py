@@ -70,6 +70,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
+from scripts.run_tests.collect_count import CollectTally, _is_collect_only
 from scripts.run_tests.split import plan_chunks
 from scripts.run_tests_launch import start_pytest
 
@@ -611,10 +612,14 @@ def _run_one_file(
         4 = pytest CLI usage error
         5 = no tests collected
 
-    We treat exit 5 as a pass: it just means every test in the file was
-    skipped or filtered by a marker (e.g. ``-m 'not integration'`` skips
-    files where every test is marked integration). That's intentional and
-    not a failure mode.
+    We treat exit 5 as a pass during a normal run: it just means every
+    test in the file was skipped or filtered by a marker (e.g.
+    ``-m 'not integration'`` skips files where every test is marked
+    integration). That's intentional and not a failure mode.
+
+    ``--collect-only`` is the exception. Callers need pytest's real exit
+    code (5 when nothing was collected) and the collected count, so that
+    mode does not rewrite exit 5.
 
     On per-file timeout (``file_timeout`` seconds) or any other exception
     during ``communicate()``, we kill the whole process group / process
@@ -738,13 +743,14 @@ def _run_one_file_once(
         # status the failure dump shows only a green pytest summary.
         output += f"(pytest child exit status {rc})\n"
 
-    if rc == 5:
+    if rc == 5 and not _is_collect_only(pytest_args):
         # No tests collected in THIS file — legitimate per-file: a
         # platform-gated or fully-marker-filtered file (e.g. a win32-only
         # suite on Linux) collects nothing and must not fail the suite.
         # Tolerated here; the RUN-level guard in main() still fails when
         # NOTHING was collected across every file, so a broken invocation
         # (venv without pytest, -k that matches nothing) can't report green.
+        # --collect-only keeps exit 5 (callers need pytest's real code).
         rc = 0
     summary = _parse_pytest_summary(output)
     if rc != 0 and _COLLECTION_ERROR_RE.search(output):
@@ -1768,6 +1774,7 @@ def main() -> int:
     # nothing at all and must.
     tests_collected = 0
     files_crashed = 0
+    tally = CollectTally(pytest_passthrough)
     lock = threading.Lock()
 
     def _record_result(
@@ -1794,8 +1801,9 @@ def main() -> int:
                 summary.get(k, 0)
                 for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed")
             )
+            tally.record(summary, output, rc)
             file_times.append((fpath, subproc_wall))
-            if rc == 0:
+            if tally.passed(rc):
                 pass_count += 1
             else:
                 fail_count += 1
@@ -1808,7 +1816,7 @@ def main() -> int:
                 file_summary=summary,
                 subproc_wall=subproc_wall,
             )
-            if rc != 0:
+            if not tally.passed(rc):
                 _print_inline_failure(fpath, output, repo_root, pytest_passthrough)
 
     def _on_done(file: Path, started_at: float, fut: Future[tuple[Path, int, str, dict[str, int], float]]) -> None:
@@ -1828,7 +1836,9 @@ def main() -> int:
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
     notes = _summary_notes(failures, len(files), tests_errored, files_crashed, tests_skipped)
+    notes += tally.notes()
     print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
+    tally.print_count()
 
     # Host-OS gating note: tests marked for another OS were skipped by the
     # conftest hook, not run. Say so explicitly — a green local run on Linux
@@ -1851,7 +1861,7 @@ def main() -> int:
     # The summary line above reads green at a glance ("0 failed ... 100%
     # complete"), which has been misread as a successful verification, so say
     # it plainly AND fail the exit code.
-    no_tests_ran_at_all = bool(files) and tests_collected == 0 and not files_crashed
+    no_tests_ran_at_all = tally.unless_collecting(bool(files) and tests_collected == 0 and not files_crashed)
     if no_tests_ran_at_all:
         print()
         print(
@@ -1919,7 +1929,7 @@ def main() -> int:
     if no_tests_ran_at_all or skips_fail_the_run:
         return 1
 
-    return 0
+    return tally.exit_code()
 
 
 if __name__ == "__main__":

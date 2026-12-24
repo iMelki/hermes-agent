@@ -26,6 +26,34 @@ from agent.turn_usage import flush_pending_moa_usage, record_response_usage
 logger = logging.getLogger("agent.conversation_loop")
 
 
+class IncompatibleTextOnlyRoute(Exception):
+    """The request needs tools but the active route is the known text-only local Gemini CLI
+    endpoint (``agent.text_only_fallback_guard``); raised before anything is dispatched."""
+
+
+def record_bounded_proof_provider_attempt(agent: Any) -> None:
+    """Record one bounded-proof provider request right before dispatch, or fail closed once the
+    proof's attempt limit is spent. No-op outside proof mode (``hermes_cli.oneshot``)."""
+    attempt_limit = getattr(agent, "_proof_provider_attempt_limit", None)
+    if attempt_limit is None:
+        return
+    attempt_count = getattr(agent, "_proof_provider_attempt_count", 0)
+    if attempt_count >= attempt_limit:
+        agent._proof_blocked_provider_attempt_count = (
+            getattr(agent, "_proof_blocked_provider_attempt_count", 0) + 1
+        )
+        raise RuntimeError("bounded proof provider-attempt limit reached before request dispatch")
+    attempt_count += 1
+    agent._proof_provider_attempt_count = attempt_count
+    agent._proof_provider_attempt_events.append({
+        "sequence": attempt_count,
+        "type": "provider_attempt",
+        "provider": agent.provider,
+        "model": agent.model,
+        "api_mode": agent.api_mode,
+    })
+
+
 def stop_thinking_spinner(agent: Any, thinking_spinner: Any) -> None:
     """Stop the spinner silently and clear the thinking callback; returns ``None`` so
     callers can rebind ``thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)``."""
@@ -116,6 +144,11 @@ def perform_api_call(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
+        from agent.text_only_fallback_guard import reject_fallback
+
+        if reject_fallback({"provider": "custom", "base_url": agent.base_url}, next_api_kwargs):
+            raise IncompatibleTextOnlyRoute()
+        record_bounded_proof_provider_attempt(agent)
         _observe_sent_request(agent, next_api_kwargs, untouched=untouched)
         if _use_streaming:
             return agent._interruptible_streaming_api_call(
@@ -329,3 +362,34 @@ def nous_rate_limit_guard(
         except Exception:
             pass  # Never let rate guard break the agent loop
     return _verdict("fallthrough")
+
+
+def handle_text_only_route(agent: Any, s: Any) -> Optional[dict[str, Any]]:
+    """A tool request reached the known text-only local Gemini CLI route: nothing was sent.
+
+    Try the next fallback provider (the loop then rebuilds the request for it). With none, end
+    the turn without charging the provider a cooldown, an attempt or an iteration: the mismatch
+    is specific to this request, not a failed provider."""
+    from agent.conversation_loop import _arm_fallback_restart
+    from agent.turn_api_request import refund_unsent_api_attempt
+
+    s.thinking_spinner = stop_thinking_spinner(agent, s.thinking_spinner)
+    agent._buffer_status("The local Gemini route cannot handle this tool request; trying the next provider.")
+    previous_cooldown = getattr(agent, "_rate_limited_until", 0)
+    if agent._try_activate_fallback():
+        s.active_system_prompt = _arm_fallback_restart(agent, s.api_messages, s.active_system_prompt, s._retry)
+        s.retry_count = 0
+        s.compression_attempts = 0
+        return None
+    agent._rate_limited_until = previous_cooldown
+    refund_unsent_api_attempt(agent, s)
+    agent._flush_status_buffer()
+    agent._persist_session(s.messages, s.conversation_history)
+    return {
+        "final_response": "No compatible provider is available for this tool request.",
+        "messages": s.messages,
+        "api_calls": s.api_call_count,
+        "completed": False,
+        "failed": True,
+        "error": "unsupported_tool_calls",
+    }

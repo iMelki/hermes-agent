@@ -72,8 +72,9 @@ jobs:
   # tag is not a meaningful applicability signal.
   # ─────────────────────────────────────────────────────────────────────
   detect:
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     name: Detect affected areas
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, hermes-agent]
     timeout-minutes: 3
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
@@ -362,6 +363,13 @@ jobs:
       uv_lock: ${{ needs.detect.outputs.uv_lock == 'true' }}
       docker_meta: ${{ needs.detect.outputs.docker_meta == 'true' }}
 
+  # Fork (iMelki): always on. The Reply-To skill tests must be counted at the PR head even
+  # when the python lane would otherwise be skipped, and a run where no test executed fails.
+  reply-to-skill-tests:
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    name: Reply-To skill tests
+    uses: ./.github/workflows/reply-to-skill-tests.yml
+
   # ─────────────────────────────────────────────────────────────────────
   # Gate: runs after everything. ``if: always()`` ensures it reports a
   # status even when some deps were skipped.
@@ -403,6 +411,7 @@ jobs:
       - e2e-desktop-update
       - docs-site
       - repo-guards
+      - reply-to-skill-tests
       # e2e-desktop-perf is advisory and stays out of this list on purpose.
       # OSV runs weekly against main (osv-scanner.yml schedule), not per PR:
       # every PR was reporting the same repo-wide baseline of pinned-dep CVEs
@@ -412,12 +421,12 @@ jobs:
       # its own check. It was never required here, because it is too slow
       # to block a merge. A separate run also stops it from holding this
       # run open. That is what blocked ``gh run rerun``.
-    if: always()
+    if: ${{ (always()) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     # actions: read is for the timing report steps below (completed jobs' cache transfer logs).
     permissions:
       contents: read
       actions: read
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, hermes-agent]
     timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}

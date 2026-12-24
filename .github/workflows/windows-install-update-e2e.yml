@@ -58,7 +58,7 @@ jobs:
     # (scripts/ci/windows_journeys.py). A new test_*.py or fixture gets its own job without
     # editing this file.
     name: Plan Windows install + update journeys
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: [self-hosted, linux, hermes-agent]
     timeout-minutes: 5
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
@@ -87,12 +87,13 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   install-update:
+    if: ${{ vars.HERMES_CI_NON_LINUX == 'true' }}
     name: Windows install.ps1 + hermes update E2E (${{ matrix.shard.name }})
     needs: plan
     # Measured over two dispatches each: the longest job (test_crash_cells.py) took 16.1-17.8 min
     # on 8 vCPU, 16.6-18.2 on 4 vCPU, and 20.4 on 2 vCPU, where its mid-git-bootstrap kill cell
     # also missed its window. One journey per runner needs no more than 4 vCPU.
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: [self-hosted, windows, hermes-agent]
     timeout-minutes: 45
     strategy:
       fail-fast: false

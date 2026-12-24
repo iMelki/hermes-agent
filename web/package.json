@@ -8,7 +8,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node ../scripts/build/web.mjs",
+    "build": "node ../scripts/build/web.mjs && node scripts/check-build-stamp.mjs",
+    "check:stamp": "node scripts/check-build-stamp.mjs",
     "lint": "node ../scripts/ci/oxlint-check.mjs .",
     "lint:fix": "oxlint --fix .",
     "fix": "pnpm run lint:fix",

@@ -1,18 +1,25 @@
-# CodeRabbit configuration.
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
-# Auto-review is DISABLED repo-wide: the app was enabled at the org level on
-# 2026-08-14 and immediately began reviewing every opened PR. This repo's
-# merge gate is CI ("All required checks pass (v2)") plus maintainer review —
-# CodeRabbit reviews carry no merge weight (protect-main ruleset requires
-# 0 approving reviews), so auto-firing on the full PR firehose adds comment
-# noise without gating value.
+# Repository-level CodeRabbit settings.
 #
-# The bot stays installed and summonable on demand: comment
-# `@coderabbitai review` on any PR to request a one-off review, or
-# `@coderabbitai ignore` to mute it on a PR it has already joined.
+# A committed .coderabbit.yaml (priority 2) overrides the CodeRabbit
+# organization UI settings (priority 5), which skip every PR without the
+# coderabbit-ready label. Organization global overrides (priority 1) still
+# win over this file. Configuration inheritance is off by default, so a
+# setting not listed here and not set by a global override uses CodeRabbit's
+# schema default.
 #
-# To re-enable auto-review, flip `enabled: true` below (or delete this file —
-# the app default is on).
+# Docs: https://docs.coderabbit.ai/configuration/auto-review
+#       https://docs.coderabbit.ai/guides/configuration-overview
 reviews:
   auto_review:
-    enabled: false
+    # Review PRs automatically, with no label gate.
+    enabled: true
+    labels: []
+    # Fleet PRs open as drafts, so include them.
+    drafts: true
+    # The default branch (main) is always reviewed. Also review PRs that
+    # target the dev integration branch.
+    base_branches:
+      - "^dev$"
+      - "^main$"
