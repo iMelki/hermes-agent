@@ -151,7 +151,7 @@ class _FakeTokenServer:
                         gen = outer.generation
                         outer.current_refresh = f"fake-refresh-{gen}"
                 outer.post_started.set()
-                time.sleep(outer.delay)
+                time.sleep(outer.delay)  # health: allow HX013 -- simulated slow token endpoint: the delay is the behaviour under test
                 if ok:
                     body = json.dumps({
                         "access_token": _jwt(int(time.time()) + 3 * 3600) + f".gen{gen}",
@@ -296,7 +296,7 @@ def test_pool_only_root_grant_concurrent_seats_post_exactly_once(tmp_path, seats
                 f"{{'token_endpoint': {server.url!r}}}"
             )
             procs.append(_spawn_seat(tmp_path, profile_path, root_path, go, extra=extra))
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         results = [_result(p) for p in procs]
     assert all(r["ok"] for r in results), f"{results}; posts={server.posts}"
@@ -384,7 +384,7 @@ def test_root_mode_default_waiter_survives_slow_refresh_post(tmp_path):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=_child_env(tmp_path, **env),
         )
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         assert server.post_started.wait(30), "seat never POSTed"
         started.write_text("x", encoding="utf-8")
@@ -749,7 +749,7 @@ def test_concurrent_non_refresh_writer_is_serialised_with_refresh(tmp_path, call
                 started=str(started), call=call)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_child_env(tmp_path),
         )
-        time.sleep(1.5)
+        time.sleep(1.5)  # health: allow HX013 -- fork test pending port onto upstream auth: lets child processes park on the go-file
         go.write_text("go", encoding="utf-8")
         assert server.post_started.wait(30)
         started.write_text("x", encoding="utf-8")

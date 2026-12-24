@@ -77,7 +77,10 @@ RULES: tuple[Rule, ...] = (
     Rule("BLE001", "blind `except Exception`", "catch the exceptions this code can actually"
          " raise; a deliberate catch-all boundary must re-raise or log the traceback"
          " (`logger.exception(...)` or `exc_info=True`; `logger.warning(..., e)` is not enough)."
-         " `# noqa` is ignored here: waive with `# health: allow BLE001 -- <why>`", "ruff"),
+         " `# noqa` is ignored here: waive with `# health: allow BLE001 -- <why>`", "ruff",
+         # Fork (iMelki): a byte-for-byte, SHA-pinned copy of agent-settings' resolver; its
+         # conformance guard rejects any edit, so the waiver cannot live in the file.
+         exclude=TESTS + ("optional-skills/productivity/google-workspace/scripts/_email_reply_preview.py",)),
     Rule("E722", "bare `except:`", "catch a named exception (bare except also swallows"
          " KeyboardInterrupt/SystemExit)", "ruff"),
     # Correctness basics.

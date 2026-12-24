@@ -1774,8 +1774,7 @@ def main() -> int:
     # nothing at all and must.
     tests_collected = 0
     files_crashed = 0
-    tally = CollectTally(pytest_passthrough)
-    lock = threading.Lock()
+    lock, tally = threading.Lock(), CollectTally(pytest_passthrough)
 
     def _record_result(
         fpath: Path,
@@ -1835,10 +1834,8 @@ def main() -> int:
     elapsed = time.monotonic() - started
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
-    notes = _summary_notes(failures, len(files), tests_errored, files_crashed, tests_skipped)
-    notes += tally.notes()
-    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
-    tally.print_count()
+    notes = _summary_notes(failures, len(files), tests_errored, files_crashed, tests_skipped) + tally.notes()
+    tally.print_summary(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
 
     # Host-OS gating note: tests marked for another OS were skipped by the
     # conftest hook, not run. Say so explicitly — a green local run on Linux

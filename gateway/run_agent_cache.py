@@ -975,25 +975,6 @@ class GatewayAgentCacheMixin:
         self._spawn_release_thread(target, args, f"agent-evict-{str(session_key)[:24]}", inline_fallback=True,
                                    session_key=session_key)
 
-    def _interrupt_and_evict_timed_out_agent(self, agent: Any, session_key: str) -> None:
-        """Hard-interrupt an inactivity-timed-out agent (frees its pool worker), then drop the
-        session's cached agent (fork commit 38ff9d664e).
-
-        The agent keeps its interrupt state, so a cached copy makes the next message inherit
-        "Execution timed out (inactivity)" and fail at once. Only this timeout path evicts:
-        ordinary failed runs stay cached to avoid the MCP re-init loop (#7130). The next turn
-        rebuilds from session history."""
-        from gateway.run import _INTERRUPT_REASON_TIMEOUT, _INTERRUPT_TOOL_REASON_TIMEOUT, request_hard_interrupt
-
-        if agent:
-            request_hard_interrupt(agent, _INTERRUPT_REASON_TIMEOUT, tool_reason=_INTERRUPT_TOOL_REASON_TIMEOUT)
-        if not session_key:
-            return
-        self._evict_cached_agent(session_key)
-        logger.info(
-            "Evicted cached agent after inactivity timeout for session %s; "
-            "the next turn will rebuild from session history", session_key)
-
     def _evict_cached_agent_at_boundary(self, session_key: str) -> None:
         """Reset and compress end the conversation the provider was tracking, so the old agent's
         transcript is committed (``on_session_end``) before its clients go; a plain evict is not."""
@@ -1281,3 +1262,24 @@ class GatewayAgentCacheMixin:
             self._spawn_release_thread(self._commit_then_release_soft, (agent, key), f"agent-cache-idle-{key[:24]}",
                                        inline_fallback=False, session_key=key)
         return len(to_evict)
+
+
+def interrupt_and_evict_timed_out_agent(runner: Any, agent: Any, session_key: Optional[str]) -> None:
+    """Hard-interrupt an inactivity-timed-out agent (frees its pool worker), then drop the
+    session's cached agent (fork commit 38ff9d664e).
+
+    The agent keeps its interrupt state, so a cached copy makes the next message inherit
+    "Execution timed out (inactivity)" and fail at once. Only this timeout path evicts:
+    ordinary failed runs stay cached to avoid the MCP re-init loop (#7130). The next turn
+    rebuilds from session history. A runner without an agent cache has nothing to evict."""
+    from gateway.run import _INTERRUPT_REASON_TIMEOUT, _INTERRUPT_TOOL_REASON_TIMEOUT, request_hard_interrupt
+
+    if agent:
+        request_hard_interrupt(agent, _INTERRUPT_REASON_TIMEOUT, tool_reason=_INTERRUPT_TOOL_REASON_TIMEOUT)
+    evict = getattr(runner, "_evict_cached_agent", None)
+    if not session_key or evict is None:
+        return
+    evict(session_key)
+    logger.info(
+        "Evicted cached agent after inactivity timeout for session %s; "
+        "the next turn will rebuild from session history", session_key)

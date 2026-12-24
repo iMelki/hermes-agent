@@ -107,7 +107,9 @@ class CollectTally:
         notes = f", {self.xfailed} xfailed" if self.xfailed else ""
         return notes + (f", {self.xpassed} xpassed" if self.xpassed else "")
 
-    def print_count(self) -> None:
+    def print_summary(self, summary_line: str) -> None:
+        """Print the runner's Summary line, then the ``--collect-only`` count line if any."""
+        print(summary_line)
         if self.collect_only:
             print("count unknown" if self.count_unknown else _format_collected(self.collected))
 

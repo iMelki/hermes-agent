@@ -1301,6 +1301,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _run_agent_timeout_result(self, worker, turn_ctx: TurnContext) -> dict:
         """Synthetic failed run dict for an inactivity timeout, with the activity-tracker diagnostic;
         interrupts the agent if it is still running so the thread pool worker is freed."""
+        from gateway.run_agent_cache import interrupt_and_evict_timed_out_agent
         from gateway.session_results import record_terminal_failure
         session_key, result_holder, tools_holder = turn_ctx.session_key, turn_ctx.result_holder, turn_ctx.tools_holder
         _timed_out_agent = turn_ctx.agent_holder[0]
@@ -1317,7 +1318,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _secs_ago, worker.agent_timeout, session_key, _last_desc, _iter_n, _iter_max,
             _cur_tool or "none",
         )
-        self._interrupt_and_evict_timed_out_agent(_timed_out_agent, session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        interrupt_and_evict_timed_out_agent(self, _timed_out_agent, session_key)
         _timeout_mins = int(worker.agent_timeout // 60) or 1
         _iter_progress = format_iteration_progress(_iter_n, _iter_max)
         _diag_lines = [t("gateway.progress.timeout_header", minutes=_timeout_mins)]
