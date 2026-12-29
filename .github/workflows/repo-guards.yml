@@ -157,7 +157,7 @@ jobs:
       # .github/blob-size-allowlist.txt (CODEOWNERS-reviewed). Local: `python scripts/check --only blob-size`.
       - name: Judge files added or modified against the base branch tip
         if: ${{ !cancelled() }}
-        run: python3 scripts/ci/check_blob_size.py --base HEAD^1
+        run: python3 scripts/ci/check_blob_size.py --base "$(scripts/ci/pr_base.sh)"
 
       # tools/lazy_deps.py is an old-updater stub that only raises or stops for relaunch
       # (pm.extras is the only lazy-install surface), so a production import never gets its
@@ -399,7 +399,7 @@ jobs:
 
       - name: Check public Python SDK imports and new bundled plugins
         if: ${{ !cancelled() && steps.setup-pm.outcome == 'success' && inputs.event_name == 'pull_request' && inputs.python }}
-        run: python3 -m scripts.check_plugin_sdk_usage --base HEAD^1
+        run: python3 -m scripts.check_plugin_sdk_usage --base "$(scripts/ci/pr_base.sh)"
 
       # ── Pull requests, python lane: pinned catalog plugins this change breaks (warning) ──
 
@@ -415,7 +415,7 @@ jobs:
       - name: Name the pinned catalog plugins this change breaks
         id: catalog-core-imports
         if: ${{ !cancelled() && steps.setup-pm.outcome == 'success' && inputs.event_name == 'pull_request' && inputs.python }}
-        run: python3 scripts/ci/catalog_core_imports.py check --base HEAD^1 --head HEAD
+        run: python3 scripts/ci/catalog_core_imports.py check --base "$(scripts/ci/pr_base.sh)" --head HEAD
 
       - name: Upload review status artifact (catalog core imports)
         if: always() && steps.catalog-core-imports.outcome != 'skipped'

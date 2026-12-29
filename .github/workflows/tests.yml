@@ -320,6 +320,8 @@ jobs:
           sparse-checkout: |
             tests/e2e/core/upgrade
             .github/actions/check-clean-worktree
+          # Leaves nothing out, unlike a sparse checkout's default filter (see ci.yaml's detect job).
+          filter: blob:limit=1g
       - name: List suite directories
         id: plan
         run: |

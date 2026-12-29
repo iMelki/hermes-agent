@@ -101,6 +101,10 @@ jobs:
       desktop_core_deflake_specs: ${{ steps.gate-lanes.outputs.desktop_core_deflake_specs }}
       event_name: ${{ github.event_name }}
     steps:
+      - name: Drop a half-downloaded copy left on this machine
+        # A self-hosted runner keeps its workspace between jobs, and a clone that once left file contents
+        # out never gets them back: every later job fetches them one at a time and runs out of time.
+        run: if [ "$(git config --local remote.origin.partialclonefilter)" = blob:none ]; then rm -rf .git; fi
       # Upstream checkout, not Blacksmith's: Blacksmith's post step refreshes its git mirror
       # (ls-remote of ~3,800 refs, then a repack), 1-38 s with a 9 s mean, and this job sits
       # in front of every lane. A depth-1 blobless sparse fetch of these paths gains nothing
@@ -116,6 +120,9 @@ jobs:
             hermes_agent/__init__.py
             hermes_agent/compat/
           sparse-checkout-cone-mode: false
+          # A sparse checkout leaves file contents out (blob:none) unless told otherwise, and on a machine
+          # that keeps its workspace that setting sticks to every later job. This filter leaves nothing out.
+          filter: blob:limit=1g
       - name: Leave a full checkout for the next job on this machine
         # A self-hosted runner keeps its workspace between jobs. A non-cone sparse checkout sets
         # core.sparseCheckout in .git/config, and the next job's full checkout then brings back
@@ -438,6 +445,10 @@ jobs:
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
     steps:
+      - name: Drop a half-downloaded copy left on this machine
+        # A self-hosted runner keeps its workspace between jobs, and a clone that once left file contents
+        # out never gets them back: every later job fetches them one at a time and runs out of time.
+        run: if [ "$(git config --local remote.origin.partialclonefilter)" = blob:none ]; then rm -rf .git; fi
       # Upstream sparse checkout of the gate's scripts, for the same reason as detect's: the
       # Blacksmith checkout's post step (1-49 s, 9 s mean) ran last and held this check open.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -447,6 +458,9 @@ jobs:
           sparse-checkout: |
             scripts/ci/
           sparse-checkout-cone-mode: false
+          # A sparse checkout leaves file contents out (blob:none) unless told otherwise, and on a machine
+          # that keeps its workspace that setting sticks to every later job. This filter leaves nothing out.
+          filter: blob:limit=1g
       - name: Leave a full checkout for the next job on this machine
         # A self-hosted runner keeps its workspace between jobs. A non-cone sparse checkout sets
         # core.sparseCheckout in .git/config, and the next job's full checkout then brings back
