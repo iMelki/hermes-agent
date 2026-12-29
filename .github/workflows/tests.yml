@@ -123,7 +123,11 @@ jobs:
         # No --files: the runner discovers the suite itself. The discovered
         # set is identical to the list the removed matrix job used to pass in.
         run: |
+          # A cancelled or killed job leaves its test folders behind on a machine that is kept, and they fill the
+          # disk. This runner takes one job at a time, so whatever is here now belongs to no running test.
+          rm -rf "/var/tmp/hermes-pytest-$(id -u)"
           echo "machine: $(nproc) CPUs, load $(cut -d' ' -f1-3 /proc/loadavg), $(free -g | awk '/^Mem:/ {print $7 " of " $2}') GB memory free"
+          df -h --output=target,avail,pcent /var/tmp "$GITHUB_WORKSPACE" | sed 's/^/disk: /'
           just test-all
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/6
