@@ -8,10 +8,36 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+HADOLINT_VERSION=v2.12.0
 HADOLINT_IMAGE=ghcr.io/hadolint/hadolint:v2.12.0-debian@sha256:27173fe25e062448490a32de410c08491c626a0bef360aa2ce5d5bdd9384b50d
 SHELLCHECK_VERSION=v0.12.0
 
+# A machine without Docker runs the same release's binary, checked against its published sha256.
+# Prints the binary's path.
+fetch_hadolint() {
+    local arch sha binary
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64) sha=56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010 ;;
+        aarch64) arch=arm64 sha=5798551bf19f33951881f15eb238f90aef023f11e7ec7e9f4c37961cb87c5df6 ;;
+        *) echo "no pinned hadolint for $arch" >&2; return 1 ;;
+    esac
+    binary="${RUNNER_TEMP:?}/hadolint-$HADOLINT_VERSION"
+    curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 --max-time 120 -o "$binary" \
+        "https://github.com/hadolint/hadolint/releases/download/$HADOLINT_VERSION/hadolint-Linux-$arch"
+    echo "$sha  $binary" | sha256sum -c --quiet - >&2 || return 1
+    chmod +x "$binary"
+    echo "$binary"
+}
+
 run_hadolint() {
+    local hadolint
+    if ! command -v docker >/dev/null; then
+        hadolint=$(fetch_hadolint) || return 1
+        "$hadolint" --config .hadolint.yaml --failure-threshold warning \
+            Dockerfile docker/sandbox-desktop.Dockerfile
+        return
+    fi
     docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" \
         hadolint --config .hadolint.yaml --failure-threshold warning \
         Dockerfile docker/sandbox-desktop.Dockerfile
@@ -37,7 +63,8 @@ fetch_shellcheck() {
         if curl -sSfL --retry 3 --retry-all-errors --retry-delay 5 --max-time 120 -o "$asset" \
                 "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/${asset##*/}" &&
             echo "$sha  $asset" | sha256sum -c --quiet - >&2; then
-            tar -xJf "$asset" -C "$dir"
+            # Python, not tar: tar needs the xz program, which a self-hosted runner may not have.
+            python3 -I -m tarfile -e "$asset" "$dir" >&2
             echo "$dir/shellcheck-$SHELLCHECK_VERSION/shellcheck"
             return 0
         fi

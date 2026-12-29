@@ -171,6 +171,20 @@ def test_only_unmapped_human_emails_fail_the_contributor_check(repo, step):
     assert status["results"][0]["detail"] == "zoe@example.net (Zoë New)"
 
 
+def test_contributor_check_starts_at_the_named_upstream_commit(repo, step):
+    # A fork's own main lags behind the upstream commit it last merged.
+    commit(repo, {"u": "1"}, author=("Upstream", "someone@upstream.example"))
+    upstream = git(repo, "rev-parse", "HEAD").strip()
+    commit(repo, {".github/upstream-base": f"{upstream}\n"})
+    assert step.run(repo, "check_contributor_emails.py").returncode == 0
+
+    commit(repo, {"o": "1"}, author=("Ours", "ours@fork.example"))
+    failed = step.run(repo, "check_contributor_emails.py")
+    assert failed.returncode == 1
+    assert "ours@fork.example" in failed.stdout
+    assert "someone@upstream.example" not in failed.stdout
+
+
 def test_contributor_check_matches_a_mapping_whatever_case_the_commit_uses(repo, step):
     # The directory cannot hold two case variants of one email (case-collision guard),
     # so a commit stamped `Mapped@` must pass through the `mapped@` file.

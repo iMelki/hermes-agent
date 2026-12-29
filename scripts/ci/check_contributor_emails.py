@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Fail when a commit since the merge base with origin/main has an unmapped author email.
+"""Fail when a commit since the merge base with upstream has an unmapped author email.
+
+Upstream is the commit named in ``.github/upstream-base`` (the last one merged into this fork, whose
+own main lags behind it), or origin/main when that file is absent.
 
 Run by the ``Check for unmapped contributor emails`` step of
 ``.github/workflows/repo-guards.yml``. An email is mapped if it has a file in
@@ -26,6 +29,7 @@ from scripts.ci.review_status import action_required, publish
 
 ARTIFACT = "contributor-check"
 GIT_TIMEOUT = 120
+UPSTREAM_BASE = Path(".github/upstream-base")
 LEGACY_MAP = Path("scripts/releases/authors_legacy.py")
 SKIPPED = ("*teknium*", "*noreply@github.com*", "*dependabot*", "*github-actions*",
            "*anthropic.com*", "*cursor.com*")
@@ -56,12 +60,13 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def new_author_emails() -> list[str] | int:
-    """Sorted unique author emails (``sort -u``) since the merge base with origin/main.
+    """Sorted unique author emails (``sort -u``) since the merge base with upstream.
 
     Returns git's exit code instead when there is no merge base: the step's ``bash -e`` stopped
     there, before any review status.
     """
-    merge_base = _git("merge-base", "origin/main", "HEAD")
+    upstream = UPSTREAM_BASE.read_text(encoding="utf-8-sig").strip() if UPSTREAM_BASE.is_file() else "origin/main"
+    merge_base = _git("merge-base", upstream, "HEAD")
     if merge_base.returncode:
         return merge_base.returncode
     log = _git("log", f"{merge_base.stdout.strip()}..HEAD", "--format=%ae", "--no-merges").stdout
