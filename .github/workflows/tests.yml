@@ -46,7 +46,8 @@ jobs:
     # on the split without a planning job.
     name: Run tests (${{ matrix.slice }}/6)
     runs-on: [self-hosted, linux, hermes-agent]
-    timeout-minutes: 30
+    # Longer than upstream's 30: the self-hosted runner has far fewer cores than its 16 (see HERMES_TEST_WORKERS).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -121,12 +122,16 @@ jobs:
         #
         # No --files: the runner discovers the suite itself. The discovered
         # set is identical to the list the removed matrix job used to pass in.
-        run: just test-all
+        run: |
+          echo "machine: $(nproc) CPUs, load $(cut -d' ' -f1-3 /proc/loadavg), $(free -g | awk '/^Mem:/ {print $7 " of " $2}') GB memory free"
+          just test-all
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/6
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
-          HERMES_TEST_WORKERS: 24
+          # Upstream's 24 is sized for a 16-core machine. On the fork's smaller shared runner it starved every
+          # batch past its 600 s limit: 1,393 of 1,606 files were killed before they finished.
+          HERMES_TEST_WORKERS: 4
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
