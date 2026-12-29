@@ -67,6 +67,7 @@ def _xai_oauth_state_from_store(auth_store: dict[str, Any]) -> Optional[dict[str
         if entry.get("last_refresh"):
             merged["last_refresh"] = entry.get("last_refresh")
         merged.setdefault("auth_mode", "oauth_pkce")
+        merged["pool_row_id"] = entry.get("id")
         return merged
 
     return state if isinstance(state, dict) else None
@@ -100,7 +101,20 @@ def _read_xai_oauth_tokens(*, _lock: bool = True) -> dict[str, Any]:
     return {
         "tokens": tokens, "last_refresh": state.get("last_refresh"),
         "discovery": state.get("discovery") or {}, "redirect_uri": state.get("redirect_uri"),
+        "pool_row_id": state.get("pool_row_id"),
     }
+
+
+def _refresh_xai_pool_row(row_id: str, *, force: bool) -> dict[str, Any]:
+    """Refresh a grant that lives only in a credential-pool row through its pool: that locks the store owning the
+    row (root's, when a profile borrows it) and writes the new pair back there, so no spent copy is left behind."""
+    from agent.credential_pool import load_pool  # health: allow PLC0415 -- credential_pool imports hermes_cli.auth at module top
+    pool = load_pool("xai-oauth")
+    row = next((entry for entry in pool.entries() if entry.id == row_id), None)
+    refreshed = pool._refresh_entry(row, force=force) if row is not None else None
+    if refreshed is None:
+        raise _xai_err(f"xAI token refresh failed. {_RELOGIN}", "xai_refresh_failed", relogin=True)
+    return {"access_token": refreshed.access_token, "refresh_token": refreshed.refresh_token}
 
 
 def _write_through_xai_oauth_to_global_root(state: dict[str, Any]) -> None:
@@ -503,10 +517,11 @@ def _quarantine_xai_oauth_tokens(exc: AuthError) -> None:
 
     Best-effort: persistence failures are logged and swallowed; the caller re-raises regardless.
     """
-    from hermes_cli.auth import _last_auth_error_marker, _load_auth_store, _load_provider_state, _save_auth_store, _store_provider_state
+    from hermes_cli.auth import _global_auth_file_path, _last_auth_error_marker, _load_auth_store, _load_provider_state_with_source, _same_path, _save_auth_store, _store_provider_state, _write_through_xai_oauth_to_global_root
     try:
         store = _load_auth_store()
-        state = _load_provider_state(store, "xai-oauth") or {}
+        state, source_path = _load_provider_state_with_source(store, "xai-oauth")
+        state = state or {}
         tokens = dict(state.get("tokens") or {})
         tokens.pop("access_token", None)
         tokens.pop("refresh_token", None)
@@ -517,6 +532,11 @@ def _quarantine_xai_oauth_tokens(exc: AuthError) -> None:
         state["last_auth_error"] = _last_auth_error_marker(
             "xai-oauth", exc, reason="runtime_refresh_failure", default_code="xai_refresh_failed",
         )
+        global_root = _global_auth_file_path()
+        if source_path is not None and global_root is not None and _same_path(source_path, global_root):
+            # The dead grant is root's: an empty copy in the profile would hide a later root sign-in from it.
+            _write_through_xai_oauth_to_global_root(state)
+            return
         _store_provider_state(store, "xai-oauth", state, set_active=False)
         _save_auth_store(store)
     except Exception as save_exc:
@@ -539,7 +559,7 @@ def resolve_xai_oauth_runtime_credentials(
     refresh_skew_seconds: Optional[int] = None,
     expected_access_token: Optional[str] = None,
 ) -> dict[str, Any]:
-    from hermes_cli.auth import _auth_store_lock, _is_terminal_xai_oauth_refresh_error, _refresh_xai_oauth_tokens
+    from hermes_cli.auth import _is_terminal_xai_oauth_refresh_error, _provider_state_transaction, _refresh_xai_oauth_tokens
 
     def _should_refresh(data: dict[str, Any]) -> bool:
         access_token = _clean(data["tokens"].get("access_token"))
@@ -555,7 +575,10 @@ def resolve_xai_oauth_runtime_credentials(
     tokens = dict(data["tokens"])
     refresh_timeout_seconds = env_float("HERMES_XAI_REFRESH_TIMEOUT_SECONDS", 20)
     if _should_refresh(data):
-        with _auth_store_lock(timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)):
+        # Also locks the root store when the grant is borrowed from it: every profile shares that single-use refresh
+        # token, and a profile's own lock does not keep its siblings from spending it.
+        with _provider_state_transaction(
+                "xai-oauth", timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)):
             # Re-read under the lock: a concurrent caller may already have rotated the grant.
             data = _read_xai_oauth_tokens(_lock=False)
             tokens = dict(data["tokens"])
@@ -566,7 +589,9 @@ def resolve_xai_oauth_runtime_credentials(
                     message="xAI OAuth singleton changed before refresh; refusing cross-account swap.",
                     relogin_required=False,
                 )
-            if _should_refresh(data):
+            if _should_refresh(data) and data.get("pool_row_id"):
+                tokens = _refresh_xai_pool_row(data["pool_row_id"], force=force_refresh)
+            elif _should_refresh(data):
                 discovery = data.get("discovery")
                 token_endpoint = _xai_resolve_token_endpoint(
                     discovery.get("token_endpoint") if isinstance(discovery, dict) else None, refresh_timeout_seconds,
