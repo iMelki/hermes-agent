@@ -20,8 +20,10 @@ cd "$REPO_ROOT"
 SHA="$(git rev-parse HEAD)"
 # Actions sets GITHUB_SHA to the merge ref on pull_request. The checkout
 # must be that commit, not a fork head override.
-if [ -n "${GITHUB_SHA:-}" ] && [ "$SHA" != "$GITHUB_SHA" ]; then
-  echo "::error::checked out ${SHA}, expected github.sha ${GITHUB_SHA}"
+# A release run names its commit, which the workflow passes as EXPECTED_SHA.
+EXPECTED_SHA="${EXPECTED_SHA:-${GITHUB_SHA:-}}"
+if [ -n "$EXPECTED_SHA" ] && [ "$SHA" != "$EXPECTED_SHA" ]; then
+  echo "::error::checked out ${SHA}, expected ${EXPECTED_SHA}"
   exit 1
 fi
 GITHUB_SHA_VALUE="${GITHUB_SHA:-$SHA}"

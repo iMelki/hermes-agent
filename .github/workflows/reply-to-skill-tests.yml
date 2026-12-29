@@ -9,6 +9,11 @@ name: Reply-To skill tests
 
 on:
   workflow_call:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -17,8 +22,8 @@ permissions:
 # and a newer push cancels the older one. Own group so it does not
 # cancel the sharded suite (tests-${{ github.ref }}).
 concurrency:
-  group: reply-to-skill-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: reply-to-skill-tests-${{ (github.ref_type == 'tag' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.commit == '' }}
 
 jobs:
   reply-to-skill-tests:
@@ -29,9 +34,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # Default checkout is the pull request merge ref in this
-          # repository. Do not set repository or ref: the token cannot
-          # fetch a fork, and an older head may not contain this script.
+          # Empty except on a release run, so a pull request keeps the default
+          # merge ref in this repository. Do not set repository or a PR head:
+          # the token cannot fetch a fork, and an older head may not contain
+          # this script.
+          ref: ${{ inputs.commit }}
           # Do not leave GITHUB_TOKEN in .git.
           persist-credentials: false
 
@@ -54,4 +61,5 @@ jobs:
       - name: Run Reply-To skill tests
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_SHA: ${{ inputs.commit || github.sha }}
         run: scripts/ci/reply_to_skill_tests.sh
