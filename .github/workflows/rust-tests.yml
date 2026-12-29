@@ -50,8 +50,7 @@ jobs:
       - name: Install Tauri system dependencies
         working-directory: .
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
+          scripts/ci/ensure_apt_packages.sh \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \

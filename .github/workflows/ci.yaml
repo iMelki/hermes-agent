@@ -116,6 +116,11 @@ jobs:
             hermes_agent/__init__.py
             hermes_agent/compat/
           sparse-checkout-cone-mode: false
+      - name: Leave a full checkout for the next job on this machine
+        # A self-hosted runner keeps its workspace between jobs. A non-cone sparse checkout sets
+        # core.sparseCheckout in .git/config, and the next job's full checkout then brings back
+        # only the files listed above. The files are already on disk here, so drop the setting.
+        run: git config --local --unset-all core.sparseCheckout || [ $? -eq 5 ]
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
@@ -440,6 +445,11 @@ jobs:
           sparse-checkout: |
             scripts/ci/
           sparse-checkout-cone-mode: false
+      - name: Leave a full checkout for the next job on this machine
+        # A self-hosted runner keeps its workspace between jobs. A non-cone sparse checkout sets
+        # core.sparseCheckout in .git/config, and the next job's full checkout then brings back
+        # only the files listed above. The files are already on disk here, so drop the setting.
+        run: git config --local --unset-all core.sparseCheckout || [ $? -eq 5 ]
       - name: Evaluate job results
         id: evaluate
         # Shared with the stable orchestrator (scripts/ci/required_results.py
