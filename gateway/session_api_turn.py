@@ -70,7 +70,7 @@ def check_api_turn(authority, ref, payload):
                 or (data['history'] is not None and not isinstance(data['history'], list))
                 or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
             raise AuthorityRefusal('invalid_params')
-        if set(data['settings']) - set(_SETTING_KEYS):
+        if set(data['settings']) - {*_SETTING_KEYS, 'tool_profile'}:
             raise AuthorityRefusal('invalid_params')
     settings = payload.get('api_turn_v1', {}).get('settings') or api_settings(authority, ref)
     check_api_settings(adapter, settings)
@@ -91,6 +91,9 @@ def api_session_vars():
 
 
 def check_api_settings(adapter, settings):
+    from gateway.platforms.api_server_voice import RUN_TOOL_PROFILES
+    if settings.get('tool_profile') not in (None, *RUN_TOOL_PROFILES):
+        raise AuthorityRefusal('invalid_params')
     dispatch = settings.get('room_dispatch')
     # A room policy is only ever issued with the dispatch it was verified for; a policy-only
     # blob (e.g. queued by an older build) would otherwise widen the operator's API config.
@@ -164,6 +167,8 @@ def admit_api_steps(adapter, **kwargs):
     sid = authority.logical_owner(sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
+    if kwargs.get('tool_profile') is not None:  # only a narrowed run names one, so other payloads are unchanged
+        settings['tool_profile'] = kwargs['tool_profile']
     # Route credentials remain in the server's configuration, never admission JSON.
     route = settings.get('route')
     if route and route.get('api_key'):
@@ -640,6 +645,15 @@ def publish_api_tool_event(authority, session_id, generation, event_type, call_i
         authority.with_running_generation(session_id, generation, emit)
     except AuthorityRefusal:
         return
+
+
+def api_turn_toolsets(user_config, default):
+    """The executing API admission's toolsets: *default*, or its ``tool_profile``'s narrowed ones."""
+    current = api_execution.get()
+    if current is None:
+        return default
+    from gateway.platforms.api_server_voice import profile_toolsets
+    return profile_toolsets(current['settings'].get('tool_profile'), user_config, default)
 
 
 def api_runtime_locked():

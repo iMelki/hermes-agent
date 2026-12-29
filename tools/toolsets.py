@@ -64,6 +64,13 @@ tool_registry.core_tool_names = frozenset(_HERMES_CORE_TOOLS)
 _HERMES_WEBHOOK_SAFE_TOOLS = ["web_search", "web_extract", "vision_analyze", "clarify"]
 
 
+# Tools a voice-started API run may use (POST /v1/runs with ``tool_profile: "voice"``). Strictly read-only: no
+# shell (whatever an approval list says), file writes, browser, jobs, code, delegation, or skill/memory writes.
+VOICE_RUN_TOOLS = [
+    "web_search", "web_extract", "read_file", "search_files", "session_search", "skills_list", "skill_view",
+]
+
+
 def _ts(description, tools=(), includes=(), **extra):
     """One TOOLSETS entry (fresh lists per entry; extra keys such as posture pass through)."""
     return {"description": description, "tools": list(tools), "includes": list(includes), **extra}
@@ -212,6 +219,8 @@ TOOLSETS = {
         "interactive UI tools like clarify or send_message)",
         _core_without("text_to_speech", "clarify", "computer_use", kanban=False),
     ),
+    # The API server narrows it further to what the platform already enables (gateway/platforms/api_server_voice.py).
+    "hermes-voice": _ts("Read-only research tools (no shell, no writes), for voice-started runs", VOICE_RUN_TOOLS),
     "hermes-cli": _bundle("Full interactive CLI toolset - all default tools plus cronjob management"),
 
     # Mirrors hermes-cli; `hermes tools` platform config filters it down and

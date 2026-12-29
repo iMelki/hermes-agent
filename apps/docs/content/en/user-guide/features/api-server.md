@@ -718,6 +718,29 @@ Canonical controls do not accept identityless or bulk responses. Stale generatio
 foreign prompt IDs, and settled runs return HTTP 409. Existing run authentication
 and hosted-room approval restrictions still apply.
 
+### GET /v1/runs/\{run_id\}/approvals
+
+Lists the approvals a run is waiting on, oldest first, with secrets redacted. A client that shows approvals to a
+person should answer only what it showed: send the first entry's `digest` back as `expected_digest`.
+
+```json
+{"choice": "once", "expected_digest": "5c38eccc1a698648735f5604c593d900"}
+```
+
+The digest covers the whole command, its description and that approval's own id, so an old answer never matches a
+later approval, even for an identical command. If another approval is now the oldest, the server answers nothing
+and returns `409 approval_head_changed` with `current_digest`; if none is pending, `409 approval_not_pending`.
+`command_truncated` is true when the listed command was cut for display.
+
+### Voice runs (`tool_profile`)
+
+`POST /v1/runs` accepts `"tool_profile": "voice"` for runs started by voice. The run gets only read-only tools
+(read and search files, web search and extract, session search, list and view skills), narrowed further to what the
+API server already enables: no shell, no writes, no browser and no delegation. It always starts its own session, so
+combining it with `session_id`, `previous_response_id`, `if_busy` or a session key returns
+`400 tool_profile_needs_new_session`. It is refused with `409 approvals_not_enforced` unless `approvals.mode` is
+`manual` with no bypass active, which `GET /v1/capabilities` reports as `approvals.enforced`.
+
 ### POST /v1/runs/\{run_id\}/clarify
 
 Answer a canonical clarification with `request_id`, `execution_generation`, and

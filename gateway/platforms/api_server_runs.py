@@ -29,11 +29,12 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
-from gateway.platforms import api_server_drain
+from gateway.platforms import api_server_drain, api_server_voice
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_busy import apply_if_busy, cancel_queued_run, parse_if_busy
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from gateway.platforms.api_server_voice import handle_run_approvals as _handle_run_approvals
 from persistence import AuthorityRefusal
 
 
@@ -325,6 +326,7 @@ def _http_routes(self) -> list[tuple[str, str, Any]]:
     return [
         ("POST", "/v1/runs", self._handle_runs), ("GET", "/v1/runs/{run_id}", self._handle_get_run),
         ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
+        ("GET", "/v1/runs/{run_id}/approvals", self._handle_run_approvals),
         ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
         ("POST", "/v1/runs/{run_id}/clarify", self._handle_run_clarify),
         ("POST", "/v1/runs/{run_id}/steer", self._handle_steer_run),
@@ -869,6 +871,17 @@ async def _admit_run_to_authority(
     return None
 
 
+async def _checked_run_input(body, gateway_session_key, _openai_error):
+    """:func:`_run_request_input`, plus the refusal of a ``tool_profile`` this run may not have."""
+    user_message, if_busy, input_err = _run_request_input(body, _openai_error)
+    if input_err is None:
+        refusal = await asyncio.to_thread(api_server_voice.check_tool_profile, body, gateway_session_key)
+        if refusal is not None:
+            message, code, status = refusal
+            input_err = _json_error(_openai_error, message, code=code, status=status)
+    return user_message, if_busy, input_err
+
+
 async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Response:
     """POST /v1/runs — start an agent run, return run_id immediately."""
     _openai_error = _api_server._openai_error
@@ -895,7 +908,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     idempotency_scope, idempotency_fingerprint = _run_idempotency_identity(
         self, request, body, gateway_session_key, idempotency_key)
     raw_input = body.get("input")
-    user_message, if_busy, input_err = _run_request_input(body, _openai_error)
+    user_message, if_busy, input_err = await _checked_run_input(body, gateway_session_key, _openai_error)
     if input_err is not None:
         return input_err
     try:
@@ -977,6 +990,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             agent_kwargs=dict(
                 ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
                 route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
+                **({"tool_profile": body["tool_profile"]} if body.get("tool_profile") else {}),
                 **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
             request_profile=_api_server._api_request_profile.get(),
             turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
@@ -1223,6 +1237,8 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             tool_cb = self._make_run_event_callback(run_id, loop)
 
             def _control_cb(event_type, prompt):
+                if event_type == "approval.request":
+                    prompt = {**prompt, "digest": api_server_voice.approval_digest(prompt)}
                 # Same authority prompt the WS viewer and GET pending_controls expose, on the
                 # run's own stream so a streaming-only client learns it must respond.
                 with suppress(Exception):
@@ -1476,10 +1492,16 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
         body = await request.json()
     except Exception:
         return _json_error(_openai_error, "Invalid JSON", status=400)
+    digest_bound = isinstance(body, dict) and body.get("expected_digest") is not None
+    if digest_bound:
+        body, refused = await api_server_voice.bind_expected_digest(self, run_id, body, _api_server=_api_server)
+        if refused is not None:
+            return refused
     if getattr(self.gateway_runner, 'session_authority', None) is not None:
         if self._room_grant_token(request) and body.get('choice') not in {'once', 'deny'}:
             return _json_error(_openai_error, 'Room approvals require once or deny', status=400)
-        return await _respond_authority_run(self, run_id, body, kind='approval', _api_server=_api_server)
+        return await _respond_authority_run(
+            self, run_id, body, kind='approval', digest_bound=digest_bound, _api_server=_api_server)
     # Normalize before the allow-list check below so aliases ("approve") aren't rejected here; the
     # alias map lives in approval.gate (lazy import: this module must not pull it in at load time).
     from approval.gate import canonical_approval_choice
@@ -1522,10 +1544,14 @@ async def _handle_run_approval(self, request: web.Request, *, _api_server) -> we
         "resolved": resolved})
 
 
-async def _respond_authority_run(self, run_id, body, *, kind, _api_server):
+async def _respond_authority_run(self, run_id, body, *, kind, digest_bound=False, _api_server):
     from gateway.platforms.api_server_authority_runs import respond_run, store_error_response
     try:
         result = await respond_run(self, run_id, body, kind=kind)
+        if digest_bound and result.get('status') == 'already_resolved':
+            # Settled between the digest check and this answer: say that nothing was answered.
+            return _json_error(_api_server._openai_error, f"Run has no pending approval: {run_id}",
+                               code="approval_not_pending", status=409)
         return web.json_response({'run_id': run_id, **result})
     except AuthorityRefusal as exc:
         return store_error_response(_api_server._openai_error, exc)
