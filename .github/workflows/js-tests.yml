@@ -60,7 +60,8 @@ jobs:
         run: |
           scripts/ci/ensure_apt_packages.sh zsh xvfb \
             libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
-            xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
+            xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64 \
+            make g++  # node-pty is compiled here: it has no ready-made Linux build
 
       # setup-pm caches pnpm's store, not the installed workspace tree.
       # The job then links the full workspace node_modules
@@ -106,9 +107,18 @@ jobs:
       # No --trust-lockfile: this install is the gate that checks every locked
       # version against pnpm-workspace.yaml's release-age policy.
       - uses: ./.github/actions/retry
+        id: js-install
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         with:
           command: just js-install
+
+      # pnpm names the package that didn't build, but not why.
+      - name: Show why a native package did not build
+        if: failure() && steps.js-install.outcome == 'failure'
+        run: |
+          for tool in make g++ python3 node; do echo "$tool: $("$tool" --version 2>&1 | head -1)"; done
+          cd node_modules/.pnpm/node-pty@*/node_modules/node-pty
+          npm run install 2>&1 | tail -80
 
       # The cached tree is keyed on the lockfile alone, so an exact hit proves
       # nothing about the manifests. This checks the lockfile still matches
