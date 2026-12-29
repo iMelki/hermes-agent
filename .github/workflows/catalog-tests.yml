@@ -29,7 +29,7 @@ jobs:
   catalog-tests:
     name: Catalog tests
     runs-on: [self-hosted, linux, hermes-agent]
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -49,6 +49,9 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+          # The self-hosted runner is slower than upstream's machine, which gives a test file 5 minutes.
+          HERMES_TEST_WORKERS: "4"
+          HERMES_TEST_FILE_TIMEOUT: "900"
         run: |
           set -euo pipefail
           mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
