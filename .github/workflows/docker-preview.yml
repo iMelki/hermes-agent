@@ -360,9 +360,7 @@ jobs:
   # keeps two runs of a PR apart.
   publish:
     needs: [auth, admit, plan, build]
-    if: >-
-      !cancelled() && github.run_attempt == 1 && needs.auth.result == 'success' && needs.admit.result == 'success' &&
-      needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    if: ${{ github.repository == 'NousResearch/hermes-agent' && (!cancelled() && github.run_attempt == 1 && needs.auth.result == 'success' && needs.admit.result == 'success' && needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: container-publish

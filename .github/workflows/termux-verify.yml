@@ -41,6 +41,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: ${{ github.repository == 'NousResearch/hermes-agent' }}
     name: Termux packaging contracts on Linux
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
@@ -71,6 +72,7 @@ jobs:
             tests/scripts/test_run_tests_shell.py
 
   tui:
+    if: ${{ github.repository == 'NousResearch/hermes-agent' }}
     name: Prebuilt TUI checks
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
@@ -102,7 +104,7 @@ jobs:
   # keeps a fork or an unprovisioned main green instead of red.
   r2-provisioned:
     name: Detect R2 credentials
-    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    if: ${{ github.repository == 'NousResearch/hermes-agent' && (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     environment: release-signing
     timeout-minutes: 5
