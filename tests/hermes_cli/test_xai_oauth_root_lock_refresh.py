@@ -70,6 +70,18 @@ def seat(tmp_path, monkeypatch):
     return profile_path, root_path
 
 
+def _on_root_lock(monkeypatch, root_path: Path, callback) -> None:
+    """Run *callback* whenever the root store's own lock is about to be taken."""
+    real_lock = auth._auth_store_lock
+
+    def lock(*args, target_path=None, **kwargs):
+        if target_path == root_path:
+            callback()
+        return real_lock(*args, target_path=target_path, **kwargs)
+
+    monkeypatch.setattr(auth, "_auth_store_lock", lock)
+
+
 # ---------------------------------------------------------------------------
 # Fake xAI token endpoint (single-use refresh tokens, like the real one)
 # ---------------------------------------------------------------------------
@@ -101,7 +113,7 @@ class _FakeTokenServer:
                         outer.current_refresh = f"fake-refresh-{gen}"
                 # Widen the race window: a second seat that did not wait for
                 # the lock would POST the same refresh token during this sleep.
-                time.sleep(outer.delay)
+                time.sleep(outer.delay)  # health: allow HX013 -- simulated slow token endpoint: the delay is the behaviour under test
                 if ok:
                     body = json.dumps({
                         "access_token": _jwt(int(time.time()) + 3 * 3600) + f".gen{gen}",
@@ -142,8 +154,10 @@ _CHILD_REFRESH = textwrap.dedent(
     auth._auth_file_path = lambda: profile_path
     auth._global_auth_file_path = lambda: root_path
     # The fake endpoint is plain http on loopback; skip the x.ai host check.
-    auth._xai_validate_oauth_endpoint = lambda url, field: url
+    from hermes_cli import auth_xai
+    auth_xai._xai_validate_oauth_endpoint = lambda url, field: url
     go = Path({go!r})
+    print("ready", flush=True)
     while not go.exists():
         time.sleep(0.005)
     try:
@@ -187,7 +201,8 @@ def test_concurrent_seat_processes_post_exactly_once(tmp_path, seats):
                     env=_child_env(tmp_path),
                 )
             )
-        time.sleep(1.5)  # let every child import and park on the go-file
+        for p in procs:
+            assert p.stdout.readline().strip() == "ready", p.communicate(timeout=90)[1]
         go.write_text("go", encoding="utf-8")
         results = []
         for p in procs:
@@ -214,24 +229,19 @@ def test_concurrent_seat_processes_post_exactly_once(tmp_path, seats):
 def test_reread_after_lock_skips_post_when_already_rotated(seat, monkeypatch):
     """Rotation by another seat while we waited -> adopt it, never POST."""
     profile_path, root_path = seat
-    _write_store(root_path, _xai_store("old-access", "old-refresh"))
+    _write_store(root_path, _xai_store(_jwt(int(time.time()) - 60), "old-refresh"))
     rotated_access = _jwt(int(time.time()) + 3 * 3600)
 
-    real_lock = auth._root_auth_store_lock
-
-    def lock_then_simulate_other_seat(*a, **kw):
-        # While we were blocked on the root lock, another seat refreshed.
-        _write_store(root_path, _xai_store(rotated_access, "rotated-refresh"))
-        return real_lock(*a, **kw)
-
-    monkeypatch.setattr(auth, "_root_auth_store_lock", lock_then_simulate_other_seat)
+    # While we were blocked on the root lock, another seat refreshed.
+    _on_root_lock(monkeypatch, root_path, lambda: _write_store(
+        root_path, _xai_store(rotated_access, "rotated-refresh")))
 
     def no_post(*a, **kw):
         raise AssertionError("refresh POST must not happen after rotation")
 
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", no_post)
 
-    creds = auth.resolve_xai_oauth_runtime_credentials(force_refresh=True)
+    creds = auth.resolve_xai_oauth_runtime_credentials()
 
     assert creds["api_key"] == rotated_access
     assert _read_store(root_path)["providers"]["xai-oauth"]["tokens"]["refresh_token"] == "rotated-refresh"
@@ -243,12 +253,6 @@ def test_root_sourced_refresh_posts_once_and_writes_root_only(seat, monkeypatch)
     _write_store(root_path, _xai_store(_jwt(int(time.time()) - 60), "root-refresh-0"))
     calls = []
     entered_root_lock = []
-    real_lock = auth._root_auth_store_lock
-
-    def tracking_lock(*a, **kw):
-        entered_root_lock.append(True)
-        return real_lock(*a, **kw)
-
     def fake_pure(access_token, refresh_token, **kw):
         calls.append(refresh_token)
         return {
@@ -258,13 +262,13 @@ def test_root_sourced_refresh_posts_once_and_writes_root_only(seat, monkeypatch)
             "last_refresh": "2026-11-19T16:00:00Z",
         }
 
-    monkeypatch.setattr(auth, "_root_auth_store_lock", tracking_lock)
+    _on_root_lock(monkeypatch, root_path, lambda: entered_root_lock.append(len(calls)))
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", fake_pure)
 
     creds = auth.resolve_xai_oauth_runtime_credentials()
 
     assert calls == ["root-refresh-0"]
-    assert entered_root_lock
+    assert entered_root_lock[0] == 0  # taken before the token was spent
     assert creds["api_key"] == "root-access-1"
     root_tokens = _read_store(root_path)["providers"]["xai-oauth"]["tokens"]
     assert root_tokens["refresh_token"] == "root-refresh-1"
@@ -291,7 +295,7 @@ def test_profile_own_credential_keeps_current_behaviour(seat, monkeypatch):
         raise AssertionError("profile-own grant must not take the root lock")
 
     monkeypatch.setattr(auth, "refresh_xai_oauth_pure", fake_pure)
-    monkeypatch.setattr(auth, "_root_auth_store_lock", root_lock_forbidden)
+    _on_root_lock(monkeypatch, root_path, root_lock_forbidden)
 
     creds = auth.resolve_xai_oauth_runtime_credentials()
 
@@ -302,72 +306,35 @@ def test_profile_own_credential_keeps_current_behaviour(seat, monkeypatch):
     assert root_tokens == {"access_token": "root-access", "refresh_token": "root-refresh", "token_type": "Bearer"}
 
 
-def test_classic_mode_has_no_separate_root_lock(tmp_path, monkeypatch):
-    """No distinct root store -> root lock is a no-op (no self-deadlock)."""
-    monkeypatch.setattr(auth, "_auth_file_path", lambda: tmp_path / "auth.json")
+def test_a_rejected_shared_grant_is_cleared_at_the_root_not_hidden_in_the_profile(seat, monkeypatch):
+    """An empty copy in the profile would keep hiding the grant after someone signs in again at the root."""
+    profile_path, root_path = seat
+    _write_store(root_path, _xai_store(_jwt(int(time.time()) - 60), "dead-refresh"))
+
+    def terminal(*a, **kw):
+        raise auth.AuthError(
+            "invalid_grant", provider="xai-oauth", code="xai_refresh_failed", relogin_required=True)
+
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", terminal)
+    with pytest.raises(auth.AuthError):
+        auth.resolve_xai_oauth_runtime_credentials()
+    root_state = _read_store(root_path)["providers"]["xai-oauth"]
+    assert "refresh_token" not in root_state["tokens"]
+    assert root_state["last_auth_error"]["code"] == "xai_refresh_failed"
+    assert "xai-oauth" not in _read_store(profile_path)["providers"]
+
+    fresh = _jwt(int(time.time()) + 3 * 3600)
+    _write_store(root_path, _xai_store(fresh, "new-refresh"))
+    assert auth.resolve_xai_oauth_runtime_credentials()["api_key"] == fresh
+
+
+def test_classic_mode_refreshes_with_one_store(tmp_path, monkeypatch):
+    """No distinct root store: one lock, no self-deadlock."""
+    store_path = tmp_path / "auth.json"
+    monkeypatch.setattr(auth, "_auth_file_path", lambda: store_path)
     monkeypatch.setattr(auth, "_global_auth_file_path", lambda: None)
-    assert auth._root_auth_lock_path() is None
-    with auth._auth_store_lock():
-        with auth._root_auth_store_lock(timeout_seconds=1):
-            pass
-
-
-_CHILD_HOLD_LOCK = textwrap.dedent(
-    """
-    import sys, time
-    from pathlib import Path
-    sys.path.insert(0, {repo!r})
-    from hermes_cli import auth
-    profile_path = Path({profile!r})
-    root_path = Path({root!r})
-    auth._auth_file_path = lambda: profile_path
-    auth._global_auth_file_path = lambda: root_path
-    with auth._root_auth_store_lock(timeout_seconds=5):
-        Path({ready!r}).write_text("locked", encoding="utf-8")
-        time.sleep(120)
-    """
-)
-
-
-def _start_holder(tmp_path: Path, profile_path: Path, root_path: Path) -> subprocess.Popen:
-    ready = tmp_path / "holder-ready"
-    code = _CHILD_HOLD_LOCK.format(
-        repo=str(REPO_ROOT), profile=str(profile_path), root=str(root_path), ready=str(ready)
-    )
-    proc = subprocess.Popen([sys.executable, "-c", code], env=_child_env(tmp_path))
-    deadline = time.monotonic() + 30
-    while not ready.exists():
-        assert proc.poll() is None, "lock holder exited early"
-        assert time.monotonic() < deadline, "lock holder never took the lock"
-        time.sleep(0.02)
-    return proc
-
-
-def test_held_root_lock_times_out_with_clear_error(seat, tmp_path):
-    profile_path, root_path = seat
-    holder = _start_holder(tmp_path, profile_path, root_path)
-    try:
-        start = time.monotonic()
-        with pytest.raises(TimeoutError) as exc:
-            with auth._root_auth_store_lock(timeout_seconds=1.5):
-                pass
-        elapsed = time.monotonic() - start
-    finally:
-        holder.kill()
-        holder.wait(timeout=10)
-    assert 1.0 <= elapsed < 6.0
-    assert "root auth store lock" in str(exc.value)
-    assert str(root_path.with_suffix(".lock")) in str(exc.value)
-
-
-def test_lock_left_by_crashed_holder_does_not_block(seat, tmp_path):
-    """A killed holder leaves the lock file on disk, but no kernel lock."""
-    profile_path, root_path = seat
-    holder = _start_holder(tmp_path, profile_path, root_path)
-    holder.kill()
-    holder.wait(timeout=10)
-    assert root_path.with_suffix(".lock").exists()
-    start = time.monotonic()
-    with auth._root_auth_store_lock(timeout_seconds=5):
-        pass
-    assert time.monotonic() - start < 3.0
+    _write_store(store_path, _xai_store(_jwt(int(time.time()) - 60), "refresh-0"))
+    monkeypatch.setattr(auth, "refresh_xai_oauth_pure", lambda *a, **kw: {
+        "access_token": "access-1", "refresh_token": "refresh-1", "last_refresh": "2026-11-19T16:00:00Z"})
+    assert auth.resolve_xai_oauth_runtime_credentials()["api_key"] == "access-1"
+    assert _read_store(store_path)["providers"]["xai-oauth"]["tokens"]["refresh_token"] == "refresh-1"

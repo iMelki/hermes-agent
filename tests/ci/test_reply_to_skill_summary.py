@@ -88,6 +88,7 @@ def test_runner_summary_counts_skip_xfail_xpass_and_error(tmp_path: Path):
         stderr=subprocess.STDOUT,
         text=True,
         timeout=60,
+        check=False,
     )
     counts = parse_summary_counts(proc.stdout)
     assert counts == {
@@ -116,6 +117,7 @@ def _run_main(tmp_path: Path, log_text: str, rc: str) -> tuple[int, str]:
         stderr=subprocess.STDOUT,
         text=True,
         timeout=30,
+        check=False,
     )
     return proc.returncode, proc.stdout
 

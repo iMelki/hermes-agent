@@ -4,9 +4,11 @@ import json
 
 import pytest
 
+from agent.provider_attempts import limit_provider_attempts, record_provider_attempt
+
 
 def _install_runtime_stubs(monkeypatch, *, effective_tools=None):
-    import hermes_cli.oneshot as oneshot
+    from hermes_cli import oneshot
 
     captured = {}
 
@@ -27,8 +29,7 @@ def _install_runtime_stubs(monkeypatch, *, effective_tools=None):
 
         def run_conversation(self, prompt):
             captured["prompt"] = prompt
-            self._proof_provider_attempt_count = 1
-            self._proof_provider_attempt_events.append({"sequence": 1, "type": "provider_attempt"})
+            record_provider_attempt(self)
             return {"final_response": "bounded report", "failed": False, "partial": False}
 
     monkeypatch.setattr(oneshot, "_create_session_db_for_oneshot", lambda: object())
@@ -111,28 +112,25 @@ def test_bounded_proof_rejects_any_effective_tool_before_provider(monkeypatch):
 
 
 def test_provider_attempt_guard_blocks_a_second_dispatch():
-    from agent.conversation_loop import _record_bounded_proof_provider_attempt
-
     agent = type("ProofAgent", (), {})()
     agent.provider = "fixture-provider"
     agent.model = "fixture-model"
     agent.api_mode = "chat_completions"
-    agent._proof_provider_attempt_limit = 1
-    agent._proof_provider_attempt_count = 0
-    agent._proof_blocked_provider_attempt_count = 0
-    agent._proof_provider_attempt_events = []
 
-    _record_bounded_proof_provider_attempt(agent)
-    assert agent._proof_provider_attempt_count == 1
-    assert len(agent._proof_provider_attempt_events) == 1
+    with limit_provider_attempts(agent, 1) as attempts:
+        record_provider_attempt(agent)
+        assert len(attempts.events) == 1
+        with pytest.raises(RuntimeError, match="before request dispatch"):
+            record_provider_attempt(agent)
+        assert attempts.blocked == 1
+        record_provider_attempt(object())  # another agent has no limit
+        assert len(attempts.events) == 1
 
-    with pytest.raises(RuntimeError, match="before request dispatch"):
-        _record_bounded_proof_provider_attempt(agent)
-    assert agent._proof_blocked_provider_attempt_count == 1
+    record_provider_attempt(agent)  # nor has this one once the proof is over
 
 
 def test_bounded_proof_cli_writes_complete_create_once_result(monkeypatch, tmp_path):
-    import hermes_cli.bounded_proof as bounded_proof
+    from hermes_cli import bounded_proof
 
     input_path = tmp_path / "input.md"
     result_path = tmp_path / "result.json"

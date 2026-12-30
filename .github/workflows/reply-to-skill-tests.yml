@@ -9,6 +9,11 @@ name: Reply-To skill tests
 
 on:
   workflow_call:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -17,21 +22,23 @@ permissions:
 # and a newer push cancels the older one. Own group so it does not
 # cancel the sharded suite (tests-${{ github.ref }}).
 concurrency:
-  group: reply-to-skill-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: reply-to-skill-tests-${{ (github.ref_type == 'tag' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.commit == '' }}
 
 jobs:
   reply-to-skill-tests:
     name: Count Reply-To skill tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, hermes-agent]
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # Default checkout is the pull request merge ref in this
-          # repository. Do not set repository or ref: the token cannot
-          # fetch a fork, and an older head may not contain this script.
+          # Empty except on a release run, so a pull request keeps the default
+          # merge ref in this repository. Do not set repository or a PR head:
+          # the token cannot fetch a fork, and an older head may not contain
+          # this script.
+          ref: ${{ inputs.commit }}
           # Do not leave GITHUB_TOKEN in .git.
           persist-credentials: false
 
@@ -43,15 +50,16 @@ jobs:
             pyproject.toml
             uv.lock
 
-      - name: Set up Python 3.11
-        run: uv python install 3.11
+      - name: Set up Python 3.14
+        run: uv python install 3.14
 
       - name: Install dependencies
         uses: ./.github/actions/retry
         with:
-          command: uv sync --locked --python 3.11 --extra all --extra dev
+          command: uv sync --locked --python 3.14 --extra all --group dev --group test
 
       - name: Run Reply-To skill tests
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_SHA: ${{ inputs.commit || github.sha }}
         run: scripts/ci/reply_to_skill_tests.sh

@@ -9,12 +9,12 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COPY = ROOT / "skills/productivity/google-workspace/scripts/_email_reply_preview.py"
+COPY = ROOT / "optional-skills/productivity/google-workspace/scripts/_email_reply_preview.py"
 PROVENANCE = (
     ROOT
-    / "skills/productivity/google-workspace/scripts/reply_to_preview.provenance.json"
+    / "optional-skills/productivity/google-workspace/scripts/reply_to_preview.provenance.json"
 )
-CONSUMER = ROOT / "skills/productivity/google-workspace/scripts/google_api.py"
+CONSUMER = ROOT / "optional-skills/productivity/google-workspace/scripts/google_api.py"
 GUARD = ROOT / "scripts/check_reply_to_primitive_conformance.py"
 
 
@@ -72,7 +72,7 @@ def _write_fixture(tmp_path: Path):
                 "canonicalPath": "shared/tools/email_reply_preview.py",
                 "canonicalCommit": "2126c39abd048588985f62daa5d057b520349b75",
                 "canonicalSha256": hashlib.sha256(copy_path.read_bytes()).hexdigest(),
-                "copyPath": "skills/productivity/google-workspace/scripts/_email_reply_preview.py",
+                "copyPath": "optional-skills/productivity/google-workspace/scripts/_email_reply_preview.py",
             }
         ),
         encoding="utf-8",

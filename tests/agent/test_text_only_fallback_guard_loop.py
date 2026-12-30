@@ -29,7 +29,7 @@ _GEMINI_URL = "http://127.0.0.1:4141/v1/gemini-cli"
 class _Handler(BaseHTTPRequestHandler):
     captured: list = []
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         req = json.loads(self.rfile.read(length).decode())
         type(self).captured.append(req)

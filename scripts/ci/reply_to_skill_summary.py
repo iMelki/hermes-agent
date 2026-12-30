@@ -90,14 +90,13 @@ def _write_step_summary(
         fh.write(f"- github.sha: `{github_sha}`\n")
         fh.write(f"- pr_head_sha: `{pr_head_sha}`\n")
         fh.write(f"- collected: {collected}\n")
-        for name in COUNT_FIELDS:
-            fh.write(f"- {name}: {counts[name]}\n")
+        fh.writelines(f"- {name}: {counts[name]}\n" for name in COUNT_FIELDS)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log, github_sha, pr_head_sha, rc, summary_path = args
-    text = open(log, encoding="utf-8", errors="replace").read()
+    text = open(log, encoding="utf-8-sig", errors="replace").read()
     counts = parse_summary_counts(text)
     collected = str(collected_count(counts))
     print(
