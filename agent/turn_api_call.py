@@ -35,7 +35,7 @@ def record_bounded_proof_provider_attempt(agent: Any) -> None:
     """Record one bounded-proof provider request right before dispatch, or fail closed once the
     proof's attempt limit is spent. No-op outside proof mode (``hermes_cli.oneshot``)."""
     attempt_limit = getattr(agent, "_proof_provider_attempt_limit", None)
-    if attempt_limit is None:
+    if not isinstance(attempt_limit, int):
         return
     attempt_count = getattr(agent, "_proof_provider_attempt_count", 0)
     if attempt_count >= attempt_limit:
