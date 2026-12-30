@@ -18,6 +18,7 @@ from agent.error_classifier import FailoverReason
 from agent.interrupt_control import note_model_dispatch
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
+from agent.provider_attempts import record_provider_attempt
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.stream_diag import bind_turn_trace
 from agent.turn_failure_copy import site_copy, stamp_failure
@@ -29,29 +30,6 @@ logger = logging.getLogger("agent.conversation_loop")
 class IncompatibleTextOnlyRoute(Exception):
     """The request needs tools but the active route is the known text-only local Gemini CLI
     endpoint (``agent.text_only_fallback_guard``); raised before anything is dispatched."""
-
-
-def record_bounded_proof_provider_attempt(agent: Any) -> None:
-    """Record one bounded-proof provider request right before dispatch, or fail closed once the
-    proof's attempt limit is spent. No-op outside proof mode (``hermes_cli.oneshot``)."""
-    attempt_limit = getattr(agent, "_proof_provider_attempt_limit", None)
-    if not isinstance(attempt_limit, int):
-        return
-    attempt_count = getattr(agent, "_proof_provider_attempt_count", 0)
-    if attempt_count >= attempt_limit:
-        agent._proof_blocked_provider_attempt_count = (
-            getattr(agent, "_proof_blocked_provider_attempt_count", 0) + 1
-        )
-        raise RuntimeError("bounded proof provider-attempt limit reached before request dispatch")
-    attempt_count += 1
-    agent._proof_provider_attempt_count = attempt_count
-    agent._proof_provider_attempt_events.append({
-        "sequence": attempt_count,
-        "type": "provider_attempt",
-        "provider": agent.provider,
-        "model": agent.model,
-        "api_mode": agent.api_mode,
-    })
 
 
 def stop_thinking_spinner(agent: Any, thinking_spinner: Any) -> None:
@@ -148,7 +126,7 @@ def perform_api_call(
 
         if reject_fallback({"provider": "custom", "base_url": agent.base_url}, next_api_kwargs):
             raise IncompatibleTextOnlyRoute()
-        record_bounded_proof_provider_attempt(agent)
+        record_provider_attempt(agent)
         _observe_sent_request(agent, next_api_kwargs, untouched=untouched)
         if _use_streaming:
             return agent._interruptible_streaming_api_call(
@@ -375,7 +353,7 @@ def handle_text_only_route(agent: Any, s: Any) -> Optional[dict[str, Any]]:
 
     s.thinking_spinner = stop_thinking_spinner(agent, s.thinking_spinner)
     agent._buffer_status("The local Gemini route cannot handle this tool request; trying the next provider.")
-    previous_cooldown = getattr(agent, "_rate_limited_until", 0)
+    previous_cooldown = agent._rate_limited_until
     if agent._try_activate_fallback():
         s.active_system_prompt = _arm_fallback_restart(agent, s.api_messages, s.active_system_prompt, s._retry)
         s.retry_count = 0

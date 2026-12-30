@@ -224,6 +224,8 @@ class AIAgent(
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
     )
+    # Deadline-clock time until which the primary provider rests; None before it first has to.
+    _rate_limited_until: float | None = None
 
     @property
     def base_url(self) -> str:

@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.provider_attempts import limit_provider_attempts
+
 # Not used here: re-exported only so ``hermes_cli.oneshot.get_fallback_chain`` stays importable and
 # patchable as on main (external operator scripts set it). The ``-z`` run reads the fallback chain
 # through the gateway from ``hermes_cli.fallback_config``, so patching this name does not change it.
@@ -317,21 +319,16 @@ def _run_agent(
                 + ", ".join(sorted(agent.valid_tool_names))
             )
         agent._api_max_retries = 1
-        agent._proof_provider_attempt_limit = 1
-        agent._proof_provider_attempt_count = 0
-        agent._proof_blocked_provider_attempt_count = 0
-        agent._proof_provider_attempt_events = []
-
-    result = agent.run_conversation(prompt)
-    if proof_mode:
+        with limit_provider_attempts(agent, 1) as attempts:
+            result = agent.run_conversation(prompt)
         result["proof"] = {
             "provider": agent.provider,
             "model": agent.model,
             "api_mode": agent.api_mode,
             "session_id": agent.session_id,
-            "provider_attempts": list(agent._proof_provider_attempt_events),
-            "provider_attempt_count": agent._proof_provider_attempt_count,
-            "blocked_provider_attempt_count": agent._proof_blocked_provider_attempt_count,
+            "provider_attempts": list(attempts.events),
+            "provider_attempt_count": len(attempts.events),
+            "blocked_provider_attempt_count": attempts.blocked,
             "tool_events": list(proof_tool_events),
             "tool_event_count": len(proof_tool_events),
             "requested_toolsets": [],
@@ -342,6 +339,8 @@ def _run_agent(
             "max_output_tokens": controls["max_output_tokens"],
             "reported_output_tokens": agent.session_output_tokens,
         }
+    else:
+        result = agent.run_conversation(prompt)
     return (result.get("final_response") or "", result)
 
 
