@@ -53,6 +53,16 @@ jobs:
           extras: '[]'
           test-environment: 'true'
 
+      # Without a compiler the full install below can't build node-pty and nothing gets checked. The web
+      # dashboard, the only interface this fork changes, doesn't use it, so it is checked on its own first.
+      - name: Check the web dashboard when the runner has no compiler
+        if: runner.os == 'Linux' && matrix.shard == 1
+        run: |
+          if command -v g++ >/dev/null; then echo "g++ is here: the checks below cover the dashboard."; exit 0; fi
+          pnpm install --frozen-lockfile --filter hermes-agent --filter "{./web}..."
+          pnpm --dir web run check
+          pnpm --dir web run build
+
       - name: Install zsh and a virtual display for Electron
         if: runner.os == 'Linux'
         # Refresh the package index first, like every other apt step here: a
