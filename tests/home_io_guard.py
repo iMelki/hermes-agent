@@ -71,7 +71,8 @@ def checkout_and_siblings(checkout: Path, temp_dir: str) -> list[str]:
     checkout, temp = checkout.resolve(), Path(temp_dir).resolve()
     siblings = [] if checkout.parent in (temp, Path(checkout.anchor)) else [
         entry for entry in checkout.parent.iterdir()
-        if not entry.name.startswith(".") and entry != checkout and not temp.is_relative_to(entry)]
+        if not entry.name.startswith(".") and entry != checkout
+        and not temp.is_relative_to(entry) and not temp.is_relative_to(entry.resolve())]
     # A sibling exposed as a symlink is protected under both names: a caller that resolves first
     # must not reach the same files unguarded.
     named = [checkout, *siblings, *(entry.resolve() for entry in siblings)]

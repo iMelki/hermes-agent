@@ -171,6 +171,12 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         probe_link.write_text("clobbered", encoding="utf-8")
     assert code.read_text(encoding="utf-8") == "unchanged"
+    # ... but a sibling link to the temp dir itself must not put the temp dir under protection.
+    (checkout.parent / "tmp-link").symlink_to(temp.parent, target_is_directory=True)
+    temp.mkdir(exist_ok=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
+    (temp / "fixture.txt").write_text("ok", encoding="utf-8")
+    (checkout.parent / "tmp-link").unlink()
     # A sibling clone that is a symlink is protected under its resolved name too.
     (checkout.parent / "linked-clone").symlink_to(external, target_is_directory=True)
     monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
