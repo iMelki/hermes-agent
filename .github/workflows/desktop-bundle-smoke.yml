@@ -268,7 +268,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          scripts/ci/ensure_apt_packages.sh \
+          sudo apt-get update -qq -o Acquire::Retries=5
+          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends \
             fuse3 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
             xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64 \
             libsecret-1-0 libatomic1 dbus-x11
