@@ -3,6 +3,7 @@ Docker sandbox (#143655's mapping), and refuses a session it cannot see. A sessi
 per-workspace sandbox only with ``docker_mount_cwd_to_workspace`` on; without it every session
 shares the profile sandbox, and a ``*_ws_*`` copy an older build left behind is not its own."""
 
+import os
 import shutil
 from pathlib import Path
 
@@ -79,6 +80,15 @@ def sandboxes(monkeypatch, tmp_path):
         return path
 
     monkeypatch.setattr(web_server_files, "_fs_path", fs_path_on_a_host_without_container_roots)
+    # A bare stream request with a plain path asks the host directly whether it can read the container path.
+    real_access = os.access
+
+    def access_on_a_host_without_container_roots(path, mode, **kwargs):
+        if any(Path(path) == root or root in Path(path).parents for root in map(Path, ("/workspace", "/root"))):
+            return False
+        return real_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", access_on_a_host_without_container_roots)
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(sandbox))
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("TERMINAL_CONTAINER_PERSISTENT", "true")
