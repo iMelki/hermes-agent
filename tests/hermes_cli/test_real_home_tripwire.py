@@ -108,6 +108,133 @@ def test_installed_desktop_app_can_be_read_but_never_changed(tmp_path, monkeypat
     assert plist.read_text(encoding="utf-8") == "unchanged"
 
 
+def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_path, monkeypatch):
+    """A broad single-process run swapped a fixture ZIP into the real checkout (agent-settings#3005)."""
+    from tests import conftest
+    from tests.home_io_guard import checkout_and_siblings
+
+    checkout, neighbour, temp = (tmp_path / "repos" / name for name in ("hermes-agent", "worktree", "tmp"))
+    for tree in (checkout, neighbour, temp):
+        (tree / "tools").mkdir(parents=True)
+        (tree / "tools" / "code.py").write_text("unchanged", encoding="utf-8")
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    protected = checkout_and_siblings(checkout, str(temp))
+    # A checkout directly in the temp dir has unrelated temp files for neighbours, not clones.
+    assert len(checkout_and_siblings(checkout, str(checkout.parent))) == 1
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", protected)
+    for tree in (checkout, neighbour):
+        code = tree / "tools" / "code.py"
+        for change in (code.unlink, lambda: code.write_text("clobbered", encoding="utf-8"),
+                       lambda: shutil.rmtree(tree), lambda: (tree / "tools").rename(tmp_path / "aside"),
+                       lambda: staged.replace(tree / "new-entry"), (tree / "new").mkdir,
+                       lambda: os.makedirs(tree / "deep" / "child")):
+            with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+                change()
+        (tree / "tools").mkdir(exist_ok=True)
+        assert [p.name for p in tree.rglob("*")] == ["tools", "code.py"]
+        assert code.read_text(encoding="utf-8") == "unchanged"
+    # Moving a folder that holds the checkout moves the checkout with it.
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        checkout.parent.rename(tmp_path / "moved")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        shutil.rmtree(checkout.parent)
+    assert (checkout / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
+    code = checkout / "tools" / "code.py"
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.truncate(code, 0)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.link(code, tmp_path / "alias.py")  # a second name would let a later write change the checkout
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.connect(checkout / "probe.db")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (checkout / "__pycache__sources").mkdir()  # only the exact bytecode folder name is exempt
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.connect(f"file:{checkout / 'uri.db'}?mode=rwc", uri=True)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.connect(checkout / "plain-uri.db", uri=True)  # uri=True on an ordinary path still writes
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.dbapi2.connect(checkout / "alias.db")  # the module's other name for connect
+    assert sqlite3.connect(":memory:").close() is None
+    monkeypatch.chdir(checkout)  # a relative name would land in the checkout: in-memory forms must not be judged as files
+    for memory_uri in ("file::memory:", "file::memory:?cache=shared", "file:memdb1?mode=memory&cache=shared"):
+        assert sqlite3.connect(memory_uri, uri=True).close() is None
+    assert sqlite3.connect(":memory:").close() is None
+    monkeypatch.chdir(tmp_path)
+    assert sqlite3.connect(f"file:{temp / 'reads.db'}?mode=rwc", uri=True).close() is None  # outside the checkout
+    assert [p.name for p in checkout.rglob("*")] == ["tools", "code.py"]
+    assert code.read_text(encoding="utf-8") == "unchanged"
+    shutil.rmtree(temp)
+    try:  # Windows without Developer Mode cannot create symlinks
+        (tmp_path / "link").symlink_to(checkout, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (tmp_path / "link" / "tools" / "code.py").unlink()
+    (tmp_path / "link").unlink()  # removing the test's own link leaves the checkout alone
+    external = tmp_path / "external-clone"
+    (external / "tools").mkdir(parents=True)
+    (external / "tools" / "code.py").write_text("unchanged", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.symlink(external, checkout / "new-link")
+    probe_link = tmp_path / "probe" / ".write_test"  # a probe-file name must not hide a link into the checkout
+    probe_link.parent.mkdir()
+    probe_link.symlink_to(code)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        probe_link.write_text("clobbered", encoding="utf-8")
+    assert code.read_text(encoding="utf-8") == "unchanged"
+    cache_link = tmp_path / "scratch" / "__pycache__"  # a bytecode-looking name must not hide a link into the checkout
+    cache_link.parent.mkdir()
+    cache_link.symlink_to(checkout, target_is_directory=True)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (cache_link / "tools" / "code.py").write_text("clobbered", encoding="utf-8")
+    assert code.read_text(encoding="utf-8") == "unchanged"
+    # ... but a sibling link to the temp dir itself must not put the temp dir under protection.
+    (checkout.parent / "tmp-link").symlink_to(temp.parent, target_is_directory=True)
+    temp.mkdir(exist_ok=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
+    (temp / "fixture.txt").write_text("ok", encoding="utf-8")
+    (checkout.parent / "tmp-link").unlink()
+    # A sibling link that cannot be resolved must not stop the run, and stays protected by its own name.
+    loop = checkout.parent / "loop"
+    loop.symlink_to(loop)
+    real_resolve = type(loop).resolve
+
+    def resolve_or_loop_error(path, *args, **kwargs):  # Python before 3.13 raises on a loop; newer ones do not
+        if path.name == "loop":
+            raise RuntimeError("Symlink loop")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(loop), "resolve", resolve_or_loop_error)
+    protected_with_loop = checkout_and_siblings(checkout, str(temp))
+    monkeypatch.setattr(type(loop), "resolve", real_resolve)
+    assert os.path.normcase(os.fspath(checkout.parent / "loop")) in protected_with_loop
+    (checkout.parent / "loop").unlink()
+    # A sibling clone that is a symlink is protected under its resolved name too.
+    (checkout.parent / "linked-clone").symlink_to(external, target_is_directory=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (external / "tools" / "code.py").unlink()
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (checkout.parent / "linked-clone" / "tools" / "code.py").unlink()
+    assert (external / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
+
+
+@pytest.mark.platforms("posix")
+def test_checkout_refuses_new_special_files(tmp_path, monkeypatch):
+    from tests import conftest
+    from tests.home_io_guard import checkout_and_siblings
+
+    checkout = tmp_path / "repos" / "hermes-agent"
+    checkout.mkdir(parents=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(tmp_path / "tmp")))
+    for make in (os.mkfifo, lambda path: os.mknod(path, 0o600)):
+        with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+            make(checkout / "special")
+    assert list(checkout.iterdir()) == []
+    os.mkfifo(tmp_path / "allowed-pipe")  # outside the checkout it still works
+
+
 def test_unprotected_paths_and_open_descriptors_still_work(protected_home, tmp_path):
     target = tmp_path / "allowed" / "file.txt"
     target.parent.mkdir()
