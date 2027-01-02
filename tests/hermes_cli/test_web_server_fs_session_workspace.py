@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-from hermes_cli import web_server
+from hermes_cli import web_server, web_server_files
 
 pytest.importorskip("starlette.testclient")
 from starlette.testclient import TestClient
@@ -64,6 +64,21 @@ def sandboxes(monkeypatch, tmp_path):
     (outside / "secret.txt").write_text("outside note", encoding="utf-8")
     (own / "escape.mp4").symlink_to(outside / "secret.mp4")
     (own / "escape.txt").symlink_to(outside / "secret.txt")
+    # The gateway host has no /workspace or /root of its own. A readable host path wins over the sandbox
+    # translation by design (a root-run gateway browses its own /root), and a Save whose container path
+    # maps nowhere lands on the host: a machine that really has a /workspace would read and write it,
+    # and a persistent runner keeps what an earlier run saved. Pin the absent host these tests assume.
+    real_fs_path = web_server_files._fs_path
+    absent_host_root = tmp_path / "host-without-container-roots"
+
+    def fs_path_on_a_host_without_container_roots(raw_path, **kwargs):
+        path = real_fs_path(raw_path, **kwargs)
+        for root in map(Path, ("/workspace", "/root")):
+            if path == root or root in path.parents:
+                return absent_host_root / path.relative_to("/")
+        return path
+
+    monkeypatch.setattr(web_server_files, "_fs_path", fs_path_on_a_host_without_container_roots)
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(sandbox))
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("TERMINAL_CONTAINER_PERSISTENT", "true")
