@@ -165,11 +165,16 @@ def test_a_real_refused_connection_raises_unreachable(tmp_path, monkeypatch):
     ssh_binary = shutil.which("ssh")
     if not ssh_binary:
         pytest.skip("OpenSSH client not installed")
+    # Without its own config ssh reads the machine's /etc/ssh, and refuses ("Bad owner or permissions") a file
+    # the user does not see as root's, as in the CI runner's user namespace: that is a different exit 255.
+    own_config_only = tmp_path / "ssh-without-system-config"
+    own_config_only.write_text(f'#!/bin/sh\nexec "{ssh_binary}" -F /dev/null "$@"\n', encoding="utf-8")
+    own_config_only.chmod(0o755)
     # A refused dial never binds a socket, so the (possibly shared short) control dir stays empty.
     control_dir = default_control_dir(tmp_path)
     conn = SshConnection(SshEndpoint(host="127.0.0.1", port=port, control_path=str(
         control_socket_path("", "127.0.0.1", port, control_dir, ownership_id=OID))),
-        ssh_binary=ssh_binary, connect_timeout_s=5)
+        ssh_binary=str(own_config_only), connect_timeout_s=5)
     with pytest.raises(SshReachError) as exc:
         conn.open()
     assert exc.value.kind == "unreachable"
