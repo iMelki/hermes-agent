@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import urllib.parse
 
 
 def _pm_generation_dirs(prefixes) -> set[Path]:
@@ -245,14 +246,35 @@ class HomeIOGuard:
             wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive="entry")
         wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive="entry")
 
-        def opens_database_for_writing(args, kwargs):  # a file on disk, not ``:memory:`` or a URI
-            database = args[0] if args else kwargs.get("database")
-            if not isinstance(database, (str, bytes, os.PathLike)) or kwargs.get("uri"):
-                return False
-            return os.fsdecode(database) not in ("", ":memory:")
+        original_connect = sqlite3.connect
 
-        wrap(sqlite3, "connect", (("database", None),), destructive=opens_database_for_writing)
+        @wraps(original_connect)
+        def guarded_connect(*args, **kwargs):
+            database = args[0] if args else kwargs.get("database")
+            uri = kwargs.get("uri", args[7] if len(args) > 7 else False)
+            if isinstance(database, (str, bytes, os.PathLike)):
+                name = os.fsdecode(database)
+                writes = name not in ("", ":memory:")
+                if uri and name.startswith("file:"):
+                    # ``file:<path>?mode=rwc`` creates or changes the file; only ``mode=ro``, ``mode=memory``
+                    # and ``immutable=1`` leave it alone.
+                    parts = urllib.parse.urlsplit(name)
+                    query = urllib.parse.parse_qs(parts.query)
+                    name = urllib.parse.unquote(parts.path)
+                    writes = bool(name) and not (
+                        query.get("mode", [""])[0] in ("ro", "memory") or query.get("immutable") == ["1"])
+                elif uri:
+                    writes = False
+                self.check(name if writes else database, destructive=writes)
+            else:
+                self.check(database)
+            return original_connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", guarded_connect)
         wrap(os, "truncate", (("path", None),), destructive=True)
+        for name in ("mkfifo", "mknod"):  # special files are new entries beside the protected ones
+            if hasattr(os, name):
+                wrap(os, name, (("path", "dir_fd"),), destructive=True)
         # A hard link makes a second name for a protected file; a symlink adds an entry beside it.
         wrap(os, "link", (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
         original_symlink = os.symlink

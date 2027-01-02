@@ -149,7 +149,13 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
         sqlite3.connect(checkout / "probe.db")
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         (checkout / "__pycache__sources").mkdir()  # only the exact bytecode folder name is exempt
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.connect(f"file:{checkout / 'uri.db'}?mode=rwc", uri=True)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.mkfifo(checkout / "pipe")
     assert sqlite3.connect(":memory:").close() is None
+    assert sqlite3.connect("file::memory:", uri=True).close() is None
+    assert sqlite3.connect(f"file:{temp / 'reads.db'}?mode=rwc", uri=True).close() is None  # outside the checkout
     assert [p.name for p in checkout.rglob("*")] == ["tools", "code.py"]
     assert code.read_text(encoding="utf-8") == "unchanged"
     shutil.rmtree(temp)
