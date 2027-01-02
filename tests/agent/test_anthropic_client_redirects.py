@@ -5,6 +5,7 @@ A 307/308 re-sends the method, the body (the conversation) and the headers, and 
 """
 import gc
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -125,8 +126,13 @@ def test_redirect_chain_is_refused_where_it_leaves_the_origin(origins):
     assert len(first.seen) == 2 and second.seen == []
 
 
-def test_trailing_dot_host_is_a_different_origin(origins):
+def test_trailing_dot_host_is_a_different_origin(origins, monkeypatch):
     first, _ = origins
+    # Whether the machine's resolver knows the trailing-dot spelling is not under test (glibc with a plain
+    # /etc/hosts does not): answer it here so only the origin decision is judged.
+    real_getaddrinfo = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda name, *args, **kwargs: real_getaddrinfo(
+        "127.0.0.1" if str(name).lower().rstrip(".") == "localhost" else name, *args, **kwargs))
     first.redirects = [f"http://localhost:{first.port}"]
     with anthropic_adapter.build_anthropic_client("sentinel-api-key", f"http://localhost.:{first.port}") as client:
         with pytest.raises(RedirectRefusedError, match="different origin"):

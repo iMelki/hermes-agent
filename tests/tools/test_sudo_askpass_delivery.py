@@ -768,6 +768,10 @@ def test_live_local_backend_noclobber_startup_keeps_caller_input(configured_pass
     temp.mkdir()
     monkeypatch.setenv("TERMINAL_TEMP_DIR", str(temp))
     env = LocalEnvironment(cwd=str(tmp_path), timeout=10, env={"TMPDIR": str(temp), "BASH_ENV": str(startup)})
+    # The capability probe runs in a shell that never sources the session's PATH export, so it would ask
+    # the host's own sudo whether it takes -A (a host without a usable sudo answers no, and the stdin form
+    # is chosen). The fake's answer is the one this test is about; the prologue re-checks it in-session.
+    env._sudo_askpass_ok = True
     try:
         assert env.execute(f"export PATH={fake.parent}:$PATH")["returncode"] == 0
         # The export must survive into the next command under noclobber, or the host's sudo runs.

@@ -124,14 +124,23 @@ def test_atomic_write_failure_preserves_original(forced_files_client, monkeypatc
 @pytest.mark.platforms("posix")
 def test_upload_overwrite_keeps_the_file_group(forced_files_client):
     """The atomic replace swaps in a new inode; an overwritten file keeps its owner and group."""
+    import errno
     import os
 
     client, root = forced_files_client
     target = _seed_file(client, root)
-    other = next((g for g in os.getgroups() if g != target.stat().st_gid), None)
+    other = None
+    for candidate in (g for g in os.getgroups() if g != target.stat().st_gid):
+        try:
+            os.chown(target, -1, candidate)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:  # a group the user namespace does not map (the runner's) cannot be set
+                raise
+            continue
+        other = candidate
+        break
     if other is None:
         pytest.skip("needs a supplementary group to tell the groups apart")
-    os.chown(target, -1, other)
 
     response = client.post("/api/files/upload", json={
         "path": str(target), "data_url": "data:text/plain;base64,bmV3", "overwrite": True})

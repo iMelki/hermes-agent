@@ -1247,6 +1247,13 @@ def test_consecutive_refused_retries_keep_single_adopted_isolated_entry(tmp_path
     from hermes_cli import update_cmd_posix_pause as pause, update_pause_record as record
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # arm_pause() and the pause below write the module's run state; with the worker's own pid in it, a later
+    # test in the same worker would see this process as a gateway it left running. Swap in fresh state so
+    # monkeypatch hands the worker back what it had.
+    monkeypatch.setattr(pause, "_RUN", None)
+    monkeypatch.setattr(pause, "_LEFT_PENDING", {})
+    monkeypatch.setattr(pause, "_REPLAY_ENVS", {})
+    monkeypatch.setattr(pause, "_KEPT_LIVE_ISOLATED", {"units": set(), "unit_pids": {}, "labels": set(), "pids": {}, "profiles": {}})
     pid = os.getpid()
     dead_owner = {"pid": _unused_pid(), "ct": "ct:0"}
     base = {"pid": pid, "home": str(tmp_path), "argv": ["hermes", "gateway", "run"], "ct": get_process_start_time(pid)}

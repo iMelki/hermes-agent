@@ -3,13 +3,14 @@ Docker sandbox (#143655's mapping), and refuses a session it cannot see. A sessi
 per-workspace sandbox only with ``docker_mount_cwd_to_workspace`` on; without it every session
 shares the profile sandbox, and a ``*_ws_*`` copy an older build left behind is not its own."""
 
+import os
 import shutil
 from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
-from hermes_cli import web_server
+from hermes_cli import web_server, web_server_files
 
 pytest.importorskip("starlette.testclient")
 from starlette.testclient import TestClient
@@ -64,6 +65,30 @@ def sandboxes(monkeypatch, tmp_path):
     (outside / "secret.txt").write_text("outside note", encoding="utf-8")
     (own / "escape.mp4").symlink_to(outside / "secret.mp4")
     (own / "escape.txt").symlink_to(outside / "secret.txt")
+    # The gateway host has no /workspace or /root of its own. A readable host path wins over the sandbox
+    # translation by design (a root-run gateway browses its own /root), and a Save whose container path
+    # maps nowhere lands on the host: a machine that really has a /workspace would read and write it,
+    # and a persistent runner keeps what an earlier run saved. Pin the absent host these tests assume.
+    real_fs_path = web_server_files._fs_path
+    absent_host_root = tmp_path / "host-without-container-roots"
+
+    def fs_path_on_a_host_without_container_roots(raw_path, **kwargs):
+        path = real_fs_path(raw_path, **kwargs)
+        for root in map(Path, ("/workspace", "/root")):
+            if path == root or root in path.parents:
+                return absent_host_root / path.relative_to("/")
+        return path
+
+    monkeypatch.setattr(web_server_files, "_fs_path", fs_path_on_a_host_without_container_roots)
+    # A bare stream request with a plain path asks the host directly whether it can read the container path.
+    real_access = os.access
+
+    def access_on_a_host_without_container_roots(path, mode, **kwargs):
+        if any(Path(path) == root or root in Path(path).parents for root in map(Path, ("/workspace", "/root"))):
+            return False
+        return real_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", access_on_a_host_without_container_roots)
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(sandbox))
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("TERMINAL_CONTAINER_PERSISTENT", "true")

@@ -35,9 +35,17 @@ def pre_handoff_purge():
                     saved[name] = module
 
     yield _purge
+    # What the test imported fresh goes, and what it evicted comes back under its package's attribute too:
+    # a later file in the same worker resolves ``hermes_cli.config`` through that attribute as well as sys.modules.
+    for name in [n for n in sys.modules if n not in saved and n not in _PRE_HANDOFF_PURGE_PROTECTED
+                 and not n.startswith("hermes_cli.update_") and n.split(".", 1)[0] in _PRE_HANDOFF_PURGE_PREFIXES]:
+        del sys.modules[name]
     for name, module in saved.items():
         if module is not None:
             sys.modules[name] = module
+            parent, _, child = name.rpartition(".")
+            if parent in sys.modules:
+                setattr(sys.modules[parent], child, module)
 
 
 @pytest.mark.parametrize("consumer", ["hermes_cli.config", "hermes_cli.managed_scope"])

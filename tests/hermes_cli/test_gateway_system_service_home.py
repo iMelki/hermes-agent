@@ -44,6 +44,20 @@ def service_account(tmp_path, monkeypatch):
         path.mkdir(parents=True)
     (target_home / "config.yaml").write_text("model: {default: x}\nmarker: benign\n", encoding="utf-8")
     os.symlink(elsewhere, target_home / "backups" / "config")
+    # The launcher route check trusts only root's and this process's entries. In a user namespace that maps
+    # only the runner's own uid (the CI runner), root's directories above the scratch tree read as the
+    # kernel's overflow uid and every route was refused; read them as root, as they are on a plain host.
+    overflow_uid = int(Path("/proc/sys/kernel/overflowuid").read_text())
+    real_lstat = os.lstat
+
+    def lstat_reading_unmapped_as_root(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if info.st_uid != overflow_uid or os.geteuid() == overflow_uid:
+            return info
+        return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, 0, info.st_gid,
+                               info.st_size, info.st_atime, info.st_mtime, info.st_ctime))
+
+    monkeypatch.setattr(os, "lstat", lstat_reading_unmapped_as_root)
     monkeypatch.setenv("HOME", str(caller_home.parent))
     monkeypatch.setenv("HERMES_HOME", str(caller_home))
     for name in ("SUDO_USER", "SUDO_UID"):

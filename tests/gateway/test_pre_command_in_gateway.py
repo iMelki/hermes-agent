@@ -201,6 +201,9 @@ def test_pre_command_fires_once_in_the_gateway_and_cli_plugins_reads_its_list(tm
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
+    # Files sharing a pooled worker may have imported plugins already: what matters is that this test loads none.
+    plugin_modules_before = {m for m in sys.modules if m.startswith('hermes_plugins.')}
+
     def no_local_plugin(*_a, **_k):
         pytest.fail('the CLI process loaded, read or fired plugin code')
     for name in ('get_plugin_manager', 'discover_plugins', 'fire_pre_command_hook', 'get_plugin_commands'):
@@ -249,7 +252,7 @@ def test_pre_command_fires_once_in_the_gateway_and_cli_plugins_reads_its_list(tm
         thread.join(timeout=5)
 
     assert proc.pid != os.getpid()
-    assert not [m for m in sys.modules if m.startswith('hermes_plugins.')]
+    assert not [m for m in sys.modules if m.startswith('hermes_plugins.') and m not in plugin_modules_before]
     assert 'plugins.list' in wire.calls
     detail = (f"(1 {t('cli.plugins.count_noun_tools')}, 1 {t('cli.plugins.count_noun_hooks')}, "
               f"1 {t('cli.plugins.count_noun_commands')})")
