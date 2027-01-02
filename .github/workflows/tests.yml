@@ -441,8 +441,7 @@ jobs:
         # systemd bus, only the test tmp writable). Ubuntu 24.04 restricts
         # unprivileged user namespaces, which bwrap needs.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
+          scripts/ci/ensure_apt_packages.sh bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           # The suite's own probe (_bwrap_usable, same flags as every sandboxed
           # run): without it the suite silently runs the updater unsandboxed.
