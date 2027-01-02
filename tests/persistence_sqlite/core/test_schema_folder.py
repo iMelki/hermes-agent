@@ -8,13 +8,24 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from hermes_constants import get_hermes_home
-from persistence.sqlite import _registry
+from persistence.sqlite import _registry, _schema
 from persistence.sqlite._schema import apply_declared_schema, schema_read_probe_statements
 from persistence.sqlite._schema_ddl import SCHEMA_SQL
 from tests.persistence_sqlite.conftest import store_for
 
 _SCHEMA_HASH = hashlib.sha256(SCHEMA_SQL.encode("utf-8")).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def _private_read_probe_memo(monkeypatch):
+    """``schema_read_probe_statements`` memoizes for the whole process, so the statements built from a planted
+    cache would reach every later test in it (a ``state_meta.store_probe`` column no store has), and a memo an
+    earlier test left would make the probe check below pass without reading its folder at all. Start empty and
+    let monkeypatch put the earlier value back."""
+    monkeypatch.setattr(_schema, "_READ_PROBE_STATEMENTS", None)
 
 
 def _plant_cache(folder: Path, probe_column: str) -> Path:
