@@ -53,8 +53,7 @@ jobs:
           persist-credentials: false
       - name: Install the native linker test prerequisite
         run: |
-          sudo apt-get update
-          sudo apt-get install -y patchelf
+          scripts/ci/ensure_apt_packages.sh patchelf
       - uses: ./.github/actions/setup-pm
         with:
           extras: '[]'
