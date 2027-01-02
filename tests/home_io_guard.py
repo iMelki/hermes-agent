@@ -6,6 +6,7 @@ from functools import lru_cache, wraps
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -269,7 +270,9 @@ class HomeIOGuard:
                     parts = urllib.parse.urlsplit(name)
                     query = urllib.parse.parse_qs(parts.query)
                     name = urllib.parse.unquote(parts.path)
-                    writes = bool(name) and not (
+                    if re.match(r"/[A-Za-z]:", name):  # file:///C:/x keeps a slash before the drive letter
+                        name = name[1:]
+                    writes = bool(name) and name != ":memory:" and not (
                         query.get("mode", [""])[0] in ("ro", "memory") or query.get("immutable") == ["1"])
                 self.check(name if writes else database, destructive=writes)
             else:

@@ -156,7 +156,11 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         sqlite3.dbapi2.connect(checkout / "alias.db")  # the module's other name for connect
     assert sqlite3.connect(":memory:").close() is None
-    assert sqlite3.connect("file::memory:", uri=True).close() is None
+    monkeypatch.chdir(checkout)  # a relative name would land in the checkout: in-memory forms must not be judged as files
+    for memory_uri in ("file::memory:", "file::memory:?cache=shared", "file:memdb1?mode=memory&cache=shared"):
+        assert sqlite3.connect(memory_uri, uri=True).close() is None
+    assert sqlite3.connect(":memory:").close() is None
+    monkeypatch.chdir(tmp_path)
     assert sqlite3.connect(f"file:{temp / 'reads.db'}?mode=rwc", uri=True).close() is None  # outside the checkout
     assert [p.name for p in checkout.rglob("*")] == ["tools", "code.py"]
     assert code.read_text(encoding="utf-8") == "unchanged"
