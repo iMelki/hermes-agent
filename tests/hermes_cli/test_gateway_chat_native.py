@@ -79,9 +79,17 @@ finally:
         return subprocess.run(["tmux", "-L", tmux_name, *args], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
 
+    pane = {}
+
     def screen():
-        result = tmux("capture-pane", "-p", "-S", "-1000", "-t", "chat")
-        return result.stdout
+        pane["last"] = tmux("capture-pane", "-p", "-S", "-1000", "-t", "chat")
+        return pane["last"].stdout
+
+    def tmux_state():
+        """Why a pane read came back empty: the last capture's exit status and stderr, and what the server holds."""
+        last, sessions = pane.get("last"), tmux("list-sessions")
+        return {"capture_rc": getattr(last, "returncode", None), "capture_stderr": getattr(last, "stderr", None),
+                "sessions_rc": sessions.returncode, "sessions": sessions.stdout, "sessions_stderr": sessions.stderr}
 
     def until(text, timeout=45):
         deadline = time.monotonic() + timeout
@@ -91,7 +99,7 @@ finally:
             if text in output:
                 return output
             time.sleep(.1)
-        raise AssertionError((text, output, log_path.read_text()))
+        raise AssertionError((text, output, tmux_state(), log_path.read_text()))
 
     def launch(*args):
         command = shlex.join([sys.executable, str(wrapper), *args])
