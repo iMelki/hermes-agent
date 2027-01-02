@@ -134,6 +134,12 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
         (tree / "tools").mkdir(exist_ok=True)
         assert [p.name for p in tree.rglob("*")] == ["tools", "code.py"]
         assert code.read_text(encoding="utf-8") == "unchanged"
+    # Moving a folder that holds the checkout moves the checkout with it.
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        checkout.parent.rename(tmp_path / "moved")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        shutil.rmtree(checkout.parent)
+    assert (checkout / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
     shutil.rmtree(temp)
     try:  # Windows without Developer Mode cannot create symlinks
         (tmp_path / "link").symlink_to(checkout, target_is_directory=True)
@@ -142,6 +148,17 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         (tmp_path / "link" / "tools" / "code.py").unlink()
     (tmp_path / "link").unlink()  # removing the test's own link leaves the checkout alone
+    # A sibling clone that is a symlink is protected under its resolved name too.
+    external = tmp_path / "external-clone"
+    (external / "tools").mkdir(parents=True)
+    (external / "tools" / "code.py").write_text("unchanged", encoding="utf-8")
+    (checkout.parent / "linked-clone").symlink_to(external, target_is_directory=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (external / "tools" / "code.py").unlink()
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (checkout.parent / "linked-clone" / "tools" / "code.py").unlink()
+    assert (external / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
 
 
 def test_unprotected_paths_and_open_descriptors_still_work(protected_home, tmp_path):

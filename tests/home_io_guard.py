@@ -72,7 +72,10 @@ def checkout_and_siblings(checkout: Path, temp_dir: str) -> list[str]:
     siblings = [] if checkout.parent in (temp, Path(checkout.anchor)) else [
         entry for entry in checkout.parent.iterdir()
         if not entry.name.startswith(".") and entry != checkout and not temp.is_relative_to(entry)]
-    return [_normcase(os.fspath(path)) for path in (checkout, *siblings)]
+    # A sibling exposed as a symlink is protected under both names: a caller that resolves first
+    # must not reach the same files unguarded.
+    named = [checkout, *siblings, *(entry.resolve() for entry in siblings)]
+    return list(dict.fromkeys(_normcase(os.fspath(path)) for path in named))
 
 
 class HomeIOGuard:
@@ -173,7 +176,10 @@ class HomeIOGuard:
             (checkouts, "checkout (or its neighbour): {}\n"
                         "Write under tmp_path; patch the module that is live now, not a stale import of it."),
         ):
-            if any(_within(absolute, tree) or _within(target, tree) for tree in trees):
+            # Removing or moving an ancestor takes the protected tree with it.
+            if any(_within(absolute, tree) or _within(target, tree)
+                   or (change == "entry" and (_contains(absolute, tree) or _contains(target, tree)))
+                   for tree in trees):
                 import pytest
                 # pytest.fail, not AssertionError: removal helpers catch Exception and would log
                 # the refusal as a warning while the test passed.
