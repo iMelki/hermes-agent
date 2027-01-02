@@ -96,7 +96,11 @@ def env(monkeypatch):
         srv.shutdown()
         shutil.rmtree(home, ignore_errors=True)
         for mod in [m for m in sys.modules if m == "run_agent" or m.startswith(reimported)]:
-            del sys.modules[mod]
+            fresh = sys.modules.pop(mod)
+            parent, _, child = mod.rpartition(".")
+            package = sys.modules.get(parent)
+            if package is not None and getattr(package, child, None) is fresh:
+                delattr(package, child)  # a submodule first imported here must not stay reachable from its package
         sys.modules.update(originals)
         for mod, module in originals.items():  # a package keeps the attribute of its last import
             parent, _, child = mod.rpartition(".")
