@@ -164,7 +164,9 @@ class HomeIOGuard:
         # Not a change to the checkout: pytest's rewritten bytecode, and the writability probes of
         # resolve_whatsapp_bridge_dir and photon's dir_writable (created and removed on the spot).
         # Exact ``__pycache__`` folder names only, and never a symlink named like a probe file.
-        transient = "__pycache__" in absolute.split(os.sep) or (
+        # A link named ``__pycache__`` only counts when it still lands in a real bytecode folder.
+        transient = ("__pycache__" in absolute.split(os.sep)
+                     and "__pycache__" in _normcase(os.path.realpath(absolute)).split(os.sep)) or (
             os.path.basename(absolute) in (".write_test", ".hermes-write-probe") and not os.path.islink(absolute))
         apps, checkouts = self.installed_apps(), () if transient else self.checkouts()
         if not (apps or checkouts):
@@ -263,8 +265,6 @@ class HomeIOGuard:
                     name = urllib.parse.unquote(parts.path)
                     writes = bool(name) and not (
                         query.get("mode", [""])[0] in ("ro", "memory") or query.get("immutable") == ["1"])
-                elif uri:
-                    writes = False
                 self.check(name if writes else database, destructive=writes)
             else:
                 self.check(database)

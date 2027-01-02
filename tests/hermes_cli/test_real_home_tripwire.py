@@ -152,7 +152,7 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         sqlite3.connect(f"file:{checkout / 'uri.db'}?mode=rwc", uri=True)
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
-        os.mkfifo(checkout / "pipe")
+        sqlite3.connect(checkout / "plain-uri.db", uri=True)  # uri=True on an ordinary path still writes
     assert sqlite3.connect(":memory:").close() is None
     assert sqlite3.connect("file::memory:", uri=True).close() is None
     assert sqlite3.connect(f"file:{temp / 'reads.db'}?mode=rwc", uri=True).close() is None  # outside the checkout
@@ -177,6 +177,12 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         probe_link.write_text("clobbered", encoding="utf-8")
     assert code.read_text(encoding="utf-8") == "unchanged"
+    cache_link = tmp_path / "scratch" / "__pycache__"  # a bytecode-looking name must not hide a link into the checkout
+    cache_link.parent.mkdir()
+    cache_link.symlink_to(checkout, target_is_directory=True)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (cache_link / "tools" / "code.py").write_text("clobbered", encoding="utf-8")
+    assert code.read_text(encoding="utf-8") == "unchanged"
     # ... but a sibling link to the temp dir itself must not put the temp dir under protection.
     (checkout.parent / "tmp-link").symlink_to(temp.parent, target_is_directory=True)
     temp.mkdir(exist_ok=True)
@@ -191,6 +197,21 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         (checkout.parent / "linked-clone" / "tools" / "code.py").unlink()
     assert (external / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
+
+
+@pytest.mark.platforms("posix")
+def test_checkout_refuses_new_special_files(tmp_path, monkeypatch):
+    from tests import conftest
+    from tests.home_io_guard import checkout_and_siblings
+
+    checkout = tmp_path / "repos" / "hermes-agent"
+    checkout.mkdir(parents=True)
+    monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(tmp_path / "tmp")))
+    for make in (os.mkfifo, lambda path: os.mknod(path, 0o600)):
+        with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+            make(checkout / "special")
+    assert list(checkout.iterdir()) == []
+    os.mkfifo(tmp_path / "allowed-pipe")  # outside the checkout it still works
 
 
 def test_unprotected_paths_and_open_descriptors_still_work(protected_home, tmp_path):
