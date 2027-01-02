@@ -154,6 +154,9 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             ctx = {
                 "inputs": inputs,
                 "github": {"event_name": event_name, "ref_type": "branch"},
+                # The fork runs its non-Linux jobs only where this repository variable is set (it has no
+                # such runners otherwise); routing is judged as if they exist, which is what the lanes are for.
+                "vars": {"HERMES_CI_NON_LINUX": "true"},
                 "needs": {n: {"outputs": (ran.get(n) or {}).get("outputs", {}),
                               "result": "success" if n in ran else "skipped"} for n in needs},
                 "__status__": {"always": True, "success": all_ran, "failure": False, "cancelled": False},

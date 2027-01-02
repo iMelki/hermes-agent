@@ -55,8 +55,17 @@ def classic_session(tmp_path):
         return subprocess.run(["tmux", "-L", tmux_name, *args], env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=10, check=False)
 
+    pane = {}
+
     def screen():
-        return tmux("capture-pane", "-p", "-J", "-S", "-3000", "-t", "chat").stdout
+        pane["last"] = tmux("capture-pane", "-p", "-J", "-S", "-3000", "-t", "chat")
+        return pane["last"].stdout
+
+    def tmux_state():
+        """Why a pane read came back empty: the last capture's exit status and stderr, and what the server holds."""
+        last, sessions = pane.get("last"), tmux("list-sessions")
+        return {"capture_rc": getattr(last, "returncode", None), "capture_stderr": getattr(last, "stderr", None),
+                "sessions_rc": sessions.returncode, "sessions": sessions.stdout, "sessions_stderr": sessions.stderr}
 
     def composer_shows(text):
         return any(row.startswith("❯") and text in row for row in screen().splitlines())
@@ -82,7 +91,7 @@ def classic_session(tmp_path):
             if current.count(expect) > seen:
                 return current
             time.sleep(.1)
-        raise AssertionError((line, expect, screen(), (home / "gw.log").read_text()))
+        raise AssertionError((line, expect, screen(), tmux_state(), (home / "gw.log").read_text()))
 
     def db(sql, *args):
         with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as conn:
@@ -106,14 +115,15 @@ def classic_session(tmp_path):
                     time.sleep(.1)
             assert desc.get("state") == "ready", (home / "gw.log").read_text()
             command = shlex.join([sys.executable, "-m", "hermes_cli.main", "--cli", "chat"])
-            tmux("new-session", "-d", "-s", "chat", "-x", "200", "-y", "50", "-c", str(cwd),
-                 command + '; printf "\\nCLI_RC=%s\\n" "$?"; sleep 120')
+            started = tmux("new-session", "-d", "-s", "chat", "-x", "200", "-y", "50", "-c", str(cwd),
+                           command + '; printf "\\nCLI_RC=%s\\n" "$?"; sleep 120')
+            assert started.returncode == 0, ("tmux new-session", started.returncode, started.stderr)
             deadline = time.monotonic() + 60
             # The banner prints before prompt_toolkit owns the tty: keys typed then are echoed raw and
             # reach the app in one burst with their Enter (a newline, not a submit). The drawn
             # composer row means the app is reading keys.
             while not ("Welcome to Hermes Agent" in screen() and composer_shows("")):
-                assert time.monotonic() < deadline, (screen(), (home / "gw.log").read_text())
+                assert time.monotonic() < deadline, (screen(), tmux_state(), (home / "gw.log").read_text())
                 time.sleep(.1)
             yield send, screen, db, session_id
             send("/quit", "CLI_RC=0")

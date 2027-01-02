@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
+import sys
 from contextlib import contextmanager
 
 import pytest
@@ -51,6 +53,16 @@ def _clean(monkeypatch):
     cleanup_all_environments()  # the next test's shell starts with its own PATH and directory
 
 
+_FAKE_SUDO_DIR = ""
+
+
+def _terminal(command, **kwargs):
+    """``tt.terminal_tool`` with the fake sudo first on the shell's own PATH. Hermes re-appends the PATH a login
+    profile dropped after the profile's (so the user's tools keep precedence), and Debian's /etc/profile resets
+    PATH: a runner with a real sudo would run that one, and print its own complaints into the output."""
+    return tt.terminal_tool(f"export PATH={shlex.quote(_FAKE_SUDO_DIR)}:\"$PATH\"; {command}", **kwargs)
+
+
 @contextmanager
 def _profile(home):
     token = set_hermes_home_override(str(home))
@@ -67,6 +79,7 @@ def _cached_sudo_with_typed_password(tmp_path, monkeypatch):
     sudo.write_text(_CACHED_SUDO, encoding="utf-8")
     sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_SUDO_DIR", str(bindir))
     monkeypatch.delenv("SUDO_PASSWORD", raising=False)
     tt.set_sudo_password_callback(lambda: TYPED)
     # Typed at an earlier prompt of this session: cached, so no prompt and no NOPASSWD probe now.
@@ -77,7 +90,7 @@ def _cached_sudo_with_typed_password(tmp_path, monkeypatch):
 def test_typed_password_left_on_stdin_is_masked_in_the_tool_result(tmp_path, monkeypatch):
     _cached_sudo_with_typed_password(tmp_path, monkeypatch)
 
-    result = _redact_secret_source_content(tt.terminal_tool("sudo true; cat", timeout=30))
+    result = _redact_secret_source_content(_terminal("sudo true; cat", timeout=30))
 
     output = json.loads(result)["output"]
     assert TYPED not in result
@@ -93,7 +106,7 @@ def test_no_fragment_of_the_leftover_password_survives_the_output_cap(tmp_path, 
     fragments = {TYPED[i:i + 4] for i in range(len(TYPED) - 3)}
     for pad in (0, 7, 14):
         command = f"sudo true; read -r pw; printf '%{pad}s' ''; for i in $(seq 300); do printf %s \"$pw\"; done"
-        output = json.loads(_redact_secret_source_content(tt.terminal_tool(command, timeout=30)))["output"]
+        output = json.loads(_redact_secret_source_content(_terminal(command, timeout=30)))["output"]
         assert "truncated" in output.lower() or "omitted" in output.lower()
         assert not [frag for frag in fragments if frag in output], (pad, output)
 
@@ -109,7 +122,7 @@ def test_a_password_inside_the_new_directory_name_does_not_lose_the_session_cwd(
     deep.mkdir(parents=True)
 
     for target, noise in ((project, ""), (deep, "head -c 3000 /dev/zero | tr '\\0' x; ")):
-        result = json.loads(tt.terminal_tool(f"{noise}cd {target} && sudo true", timeout=30))
+        result = json.loads(_terminal(f"{noise}cd {target} && sudo true", timeout=30))
 
         assert result["cwd"] == str(target.resolve()), result
         assert "HERMES_" not in result["output"]
@@ -118,7 +131,7 @@ def test_a_password_inside_the_new_directory_name_does_not_lose_the_session_cwd(
     # across lines and an opener the output ends in are ordinary output, and the real lines still count.
     marker = next(iter(tt._active_environments.values()))._cwd_marker
     printed = f"a\\n{marker} hidden\\nline2 {marker}\\nb\\n{marker}/home/te"
-    result = json.loads(tt.terminal_tool(f"cd {project} && sudo true; printf '{printed}'", timeout=30))
+    result = json.loads(_terminal(f"cd {project} && sudo true; printf '{printed}'", timeout=30))
 
     assert result["cwd"] == str(project.resolve()), result
     assert result["output"] == f"a\n{marker} hidden\nline2 {marker}\nb\n{marker}/home/te"
@@ -175,7 +188,7 @@ def test_short_typed_password_is_masked_without_lowering_the_source_value_floor(
     tts._set_cached_sudo_password(typed)
     publish_secret_source_values(get_hermes_home(), {"API_TOKEN": "abc1234"})  # vault-style, 7 chars
 
-    result = tt.terminal_tool("sudo true; cat; echo abc1234", timeout=30)
+    result = _terminal("sudo true; cat; echo abc1234", timeout=30)
     output = json.loads(_redact_secret_source_content(result))["output"]
 
     assert typed not in output
