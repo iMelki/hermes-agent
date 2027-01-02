@@ -76,9 +76,13 @@ def env(monkeypatch):
     os.makedirs(os.path.join(home, ".hermes"))
     prev = os.environ.get("HERMES_HOME")
     os.environ["HERMES_HOME"] = os.path.join(home, ".hermes")
-    for mod in list(sys.modules):
-        if mod == "run_agent" or mod.startswith(("agent.", "tools.", "hermes_")):
-            del sys.modules[mod]
+    # The modules are re-imported fresh for this loop; put the worker's originals back afterwards, or every
+    # later file sharing the process patches modules nothing imports (and a provider registry it never set up).
+    reimported = ("agent.", "tools.", "hermes_")
+    originals = {mod: module for mod, module in sys.modules.items()
+                 if mod == "run_agent" or mod.startswith(reimported)}
+    for mod in originals:
+        del sys.modules[mod]
     from run_agent import AIAgent
 
     agent = AIAgent(
@@ -91,6 +95,13 @@ def env(monkeypatch):
     finally:
         srv.shutdown()
         shutil.rmtree(home, ignore_errors=True)
+        for mod in [m for m in sys.modules if m == "run_agent" or m.startswith(reimported)]:
+            del sys.modules[mod]
+        sys.modules.update(originals)
+        for mod, module in originals.items():  # a package keeps the attribute of its last import
+            parent, _, child = mod.rpartition(".")
+            if parent in sys.modules:
+                setattr(sys.modules[parent], child, module)
         if prev is None:
             os.environ.pop("HERMES_HOME", None)
         else:
