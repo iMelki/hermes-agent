@@ -140,6 +140,18 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         shutil.rmtree(checkout.parent)
     assert (checkout / "tools" / "code.py").read_text(encoding="utf-8") == "unchanged"
+    code = checkout / "tools" / "code.py"
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.truncate(code, 0)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.link(code, tmp_path / "alias.py")  # a second name would let a later write change the checkout
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.connect(checkout / "probe.db")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        (checkout / "__pycache__sources").mkdir()  # only the exact bytecode folder name is exempt
+    assert sqlite3.connect(":memory:").close() is None
+    assert [p.name for p in checkout.rglob("*")] == ["tools", "code.py"]
+    assert code.read_text(encoding="utf-8") == "unchanged"
     shutil.rmtree(temp)
     try:  # Windows without Developer Mode cannot create symlinks
         (tmp_path / "link").symlink_to(checkout, target_is_directory=True)
@@ -148,10 +160,18 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         (tmp_path / "link" / "tools" / "code.py").unlink()
     (tmp_path / "link").unlink()  # removing the test's own link leaves the checkout alone
-    # A sibling clone that is a symlink is protected under its resolved name too.
     external = tmp_path / "external-clone"
     (external / "tools").mkdir(parents=True)
     (external / "tools" / "code.py").write_text("unchanged", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        os.symlink(external, checkout / "new-link")
+    probe_link = tmp_path / "probe" / ".write_test"  # a probe-file name must not hide a link into the checkout
+    probe_link.parent.mkdir()
+    probe_link.symlink_to(code)
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        probe_link.write_text("clobbered", encoding="utf-8")
+    assert code.read_text(encoding="utf-8") == "unchanged"
+    # A sibling clone that is a symlink is protected under its resolved name too.
     (checkout.parent / "linked-clone").symlink_to(external, target_is_directory=True)
     monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):

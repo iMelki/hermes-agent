@@ -161,8 +161,9 @@ class HomeIOGuard:
         resolved); returns the resolved path so check() does not resolve it again, or None."""
         # Not a change to the checkout: pytest's rewritten bytecode, and the writability probes of
         # resolve_whatsapp_bridge_dir and photon's dir_writable (created and removed on the spot).
-        transient = f"{os.sep}__pycache__" in absolute or os.path.basename(absolute) in (
-            ".write_test", ".hermes-write-probe")
+        # Exact ``__pycache__`` folder names only, and never a symlink named like a probe file.
+        transient = "__pycache__" in absolute.split(os.sep) or (
+            os.path.basename(absolute) in (".write_test", ".hermes-write-probe") and not os.path.islink(absolute))
         apps, checkouts = self.installed_apps(), () if transient else self.checkouts()
         if not (apps or checkouts):
             return None
@@ -242,7 +243,25 @@ class HomeIOGuard:
         for name in ("rename", "replace"):
             wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive="entry")
         wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive="entry")
-        wrap(sqlite3, "connect", (("database", None),))
+
+        def opens_database_for_writing(args, kwargs):  # a file on disk, not ``:memory:`` or a URI
+            database = args[0] if args else kwargs.get("database")
+            if not isinstance(database, (str, bytes, os.PathLike)) or kwargs.get("uri"):
+                return False
+            return os.fsdecode(database) not in ("", ":memory:")
+
+        wrap(sqlite3, "connect", (("database", None),), destructive=opens_database_for_writing)
+        wrap(os, "truncate", (("path", None),), destructive=True)
+        # A hard link makes a second name for a protected file; a symlink adds an entry beside it.
+        wrap(os, "link", (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
+        original_symlink = os.symlink
+
+        @wraps(original_symlink)
+        def guarded_symlink(src, dst, *args, **kwargs):
+            self.check(dst, dir_fd=kwargs.get("dir_fd"), destructive=True)
+            return original_symlink(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "symlink", guarded_symlink)
 
         original_open, original_close = os.open, os.close
 
