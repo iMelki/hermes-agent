@@ -64,9 +64,23 @@ def _contains(path: str, prefix: str) -> bool:
     return prefix.startswith(path) if path == os.sep else prefix.startswith(path + os.sep)
 
 
+def checkout_and_siblings(checkout: Path, temp_dir: str) -> list[str]:
+    """What a test must never change: the checkout under test and the visible entries beside it (other
+    clones and worktrees). An entry holding the temp dir is left out; so are all siblings when the
+    parent IS the temp dir or the filesystem root, where neighbours are not checkouts."""
+    checkout, temp = checkout.resolve(), Path(temp_dir).resolve()
+    siblings = [] if checkout.parent in (temp, Path(checkout.anchor)) else [
+        entry for entry in checkout.parent.iterdir()
+        if not entry.name.startswith(".") and entry != checkout and not temp.is_relative_to(entry)]
+    return [_normcase(os.fspath(path)) for path in (checkout, *siblings)]
+
+
 class HomeIOGuard:
-    def __init__(self, roots, installed_apps=lambda: ()):
+    def __init__(self, roots, installed_apps=lambda: (), checkouts=lambda: ()):
         self.roots = roots
+        # Same contract as installed_apps, for ``checkout_and_siblings()``: an updater test that lost
+        # its ``PROJECT_ROOT`` patch swapped a fixture ZIP into the real checkout.
+        self.checkouts = checkouts
         # The machine's installed desktop app (``packaged_gui_app_paths()`` before any test ran):
         # deleting, replacing or writing into it is refused. Reads stay allowed: several update
         # paths only probe it.
@@ -98,7 +112,7 @@ class HomeIOGuard:
             # which is not I/O against the home.
             if metadata and (absolute == "/proc" or absolute.startswith("/proc" + os.sep)):
                 return
-            resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
+            resolved = self._refuse_protected_change(value, absolute, destructive) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
             # Resolving the root itself (get_default_hermes_root's relative_to
             # probe) reads no state; only its contents are guarded.
@@ -139,20 +153,31 @@ class HomeIOGuard:
         finally:
             self.checking.active = False
 
-    def _refuse_installed_app_change(self, value, absolute):
-        """Fail on a change to an installed app (already normalized, literal and resolved);
-        returns the resolved path so check() does not resolve it again, or None."""
-        apps = self.installed_apps()
-        if not apps:
+    def _refuse_protected_change(self, value, absolute, change):
+        """Fail on a change to an installed app or a checkout (already normalized, literal and
+        resolved); returns the resolved path so check() does not resolve it again, or None."""
+        # Not a change to the checkout: pytest's rewritten bytecode, and the writability probes of
+        # resolve_whatsapp_bridge_dir and photon's dir_writable (created and removed on the spot).
+        transient = f"{os.sep}__pycache__" in absolute or os.path.basename(absolute) in (
+            ".write_test", ".hermes-write-probe")
+        apps, checkouts = self.installed_apps(), () if transient else self.checkouts()
+        if not (apps or checkouts):
             return None
-        resolved = _normcase(os.path.realpath(absolute))
-        for app in apps:
-            if _within(absolute, app) or _within(resolved, app):
+        resolved = target = _normcase(os.path.realpath(absolute))
+        if change == "entry" and os.path.islink(absolute):  # acts on the link itself, not on what it names
+            parent, name = os.path.split(absolute)
+            target = _normcase(os.path.join(os.path.realpath(parent), name))
+        for trees, what in (
+            (apps, "installed Hermes desktop app: {}\n"
+                   "Stub hermes_cli.gui_uninstall.packaged_gui_app_paths to a temporary path."),
+            (checkouts, "checkout (or its neighbour): {}\n"
+                        "Write under tmp_path; patch the module that is live now, not a stale import of it."),
+        ):
+            if any(_within(absolute, tree) or _within(target, tree) for tree in trees):
                 import pytest
                 # pytest.fail, not AssertionError: removal helpers catch Exception and would log
                 # the refusal as a warning while the test passed.
-                pytest.fail(f"TEST BUG: changing the REAL installed Hermes desktop app: {value}\n"
-                            "Stub hermes_cli.gui_uninstall.packaged_gui_app_paths to a temporary path.")
+                pytest.fail("TEST BUG: changing the REAL " + what.format(value))
         return resolved
 
     @staticmethod
@@ -194,17 +219,23 @@ class HomeIOGuard:
             mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
             return any(flag in mode for flag in "wax+")
 
+        def creates(args, kwargs):  # ``exist_ok`` on a directory already there changes nothing
+            path = args[0] if args else kwargs.get("path", kwargs.get("name"))
+            return kwargs.get("dir_fd") is not None or not os.path.lexists(path)
+
         for module in (builtins, io):
             wrap(module, "open", (("file", None),), destructive=open_writes)
-        for name in ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime"):
-            wrap(os, name, (("path", "dir_fd"),), destructive=name != "mkdir")
+        for name, change in (("mkdir", creates), ("unlink", "entry"), ("remove", "entry"), ("rmdir", "entry"),
+                             ("chmod", True), ("utime", True)):
+            wrap(os, name, (("path", "dir_fd"),), destructive=change)
         for name in ("stat", "lstat", "readlink", "access"):
             wrap(os, name, (("path", "dir_fd"),), metadata=True)
         for name in ("makedirs", "listdir", "scandir"):
-            wrap(os, name, (("name" if name == "makedirs" else "path", None),))
+            wrap(os, name, (("name" if name == "makedirs" else "path", None),),
+                 destructive=creates if name == "makedirs" else False)
         for name in ("rename", "replace"):
-            wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
-        wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True)
+            wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive="entry")
+        wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive="entry")
         wrap(sqlite3, "connect", (("database", None),))
 
         original_open, original_close = os.open, os.close
