@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import urllib.request
 from collections.abc import Callable
 
@@ -77,6 +78,11 @@ async def test_connector_post_to_loopback_plaintext_skips_the_installed_proxy(mo
 async def test_media_download_from_loopback_plaintext_skips_the_installed_proxy(monkeypatch, host):
     # is_relay_media_url matches on the normalized origin, so every spelling it hands the
     # bearer to must also skip the proxy.
+    # Whether the machine's resolver knows the trailing-dot spelling is not under test (glibc with a plain
+    # /etc/hosts does not): answer the loopback spellings here so only the proxy decision is judged.
+    real_getaddrinfo = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda name, *args, **kwargs: real_getaddrinfo(
+        "127.0.0.1" if str(name).lower().rstrip(".") == "localhost" else name, *args, **kwargs))
     proxy, proxy_port, via_proxy = await _capture_server(_BAD_GATEWAY)
     connector, connector_port, direct = await _capture_server(
         b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\n\r\nmedia")
