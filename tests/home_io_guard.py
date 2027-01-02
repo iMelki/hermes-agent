@@ -69,14 +69,20 @@ def checkout_and_siblings(checkout: Path, temp_dir: str) -> list[str]:
     """What a test must never change: the checkout under test and the visible entries beside it (other
     clones and worktrees). An entry holding the temp dir is left out; so are all siblings when the
     parent IS the temp dir or the filesystem root, where neighbours are not checkouts."""
+    def resolved(entry: Path) -> Path:
+        try:
+            return entry.resolve()
+        except (OSError, RuntimeError):  # a link loop must not stop the run: keep the literal name
+            return entry
+
     checkout, temp = checkout.resolve(), Path(temp_dir).resolve()
     siblings = [] if checkout.parent in (temp, Path(checkout.anchor)) else [
         entry for entry in checkout.parent.iterdir()
         if not entry.name.startswith(".") and entry != checkout
-        and not temp.is_relative_to(entry) and not temp.is_relative_to(entry.resolve())]
+        and not temp.is_relative_to(entry) and not temp.is_relative_to(resolved(entry))]
     # A sibling exposed as a symlink is protected under both names: a caller that resolves first
     # must not reach the same files unguarded.
-    named = [checkout, *siblings, *(entry.resolve() for entry in siblings)]
+    named = [checkout, *siblings, *(resolved(entry) for entry in siblings)]
     return list(dict.fromkeys(_normcase(os.fspath(path)) for path in named))
 
 
@@ -271,6 +277,7 @@ class HomeIOGuard:
             return original_connect(*args, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+        monkeypatch.setattr(sqlite3.dbapi2, "connect", guarded_connect)  # the same function under its other name
         wrap(os, "truncate", (("path", None),), destructive=True)
         for name in ("mkfifo", "mknod"):  # special files are new entries beside the protected ones
             if hasattr(os, name):

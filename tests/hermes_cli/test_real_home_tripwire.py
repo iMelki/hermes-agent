@@ -153,6 +153,8 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
         sqlite3.connect(f"file:{checkout / 'uri.db'}?mode=rwc", uri=True)
     with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
         sqlite3.connect(checkout / "plain-uri.db", uri=True)  # uri=True on an ordinary path still writes
+    with pytest.raises(pytest.fail.Exception, match="REAL checkout"):
+        sqlite3.dbapi2.connect(checkout / "alias.db")  # the module's other name for connect
     assert sqlite3.connect(":memory:").close() is None
     assert sqlite3.connect("file::memory:", uri=True).close() is None
     assert sqlite3.connect(f"file:{temp / 'reads.db'}?mode=rwc", uri=True).close() is None  # outside the checkout
@@ -189,6 +191,21 @@ def test_checkout_and_the_clones_beside_it_can_be_read_but_never_changed(tmp_pat
     monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
     (temp / "fixture.txt").write_text("ok", encoding="utf-8")
     (checkout.parent / "tmp-link").unlink()
+    # A sibling link that cannot be resolved must not stop the run, and stays protected by its own name.
+    loop = checkout.parent / "loop"
+    loop.symlink_to(loop)
+    real_resolve = type(loop).resolve
+
+    def resolve_or_loop_error(path, *args, **kwargs):  # Python before 3.13 raises on a loop; newer ones do not
+        if path.name == "loop":
+            raise RuntimeError("Symlink loop")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(loop), "resolve", resolve_or_loop_error)
+    protected_with_loop = checkout_and_siblings(checkout, str(temp))
+    monkeypatch.setattr(type(loop), "resolve", real_resolve)
+    assert os.path.normcase(os.fspath(checkout.parent / "loop")) in protected_with_loop
+    (checkout.parent / "loop").unlink()
     # A sibling clone that is a symlink is protected under its resolved name too.
     (checkout.parent / "linked-clone").symlink_to(external, target_is_directory=True)
     monkeypatch.setattr(conftest, "_REAL_CHECKOUTS", checkout_and_siblings(checkout, str(temp)))
